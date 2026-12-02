@@ -15,6 +15,7 @@
 #include <set>
 #include <stack>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 
 #include "Cbor.hpp"
@@ -362,6 +363,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
     if (aliases && !aliases->is_array()) {
         return LibraryError<std::unique_ptr<JianziContext>>("Library aliases must be an array.");
     }
+    std::set<std::string> alias_names;
     if (aliases) for (const auto& alias : *aliases) {
         const auto name_source = Member(alias, "alias");
         const auto target_source = Member(alias, "glyph");
@@ -376,12 +378,25 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
         // Formula and fallback targets still default to Other.
         const auto target_glyph = context->m_library.glyphs.find(target);
         std::string type = target_glyph != context->m_library.glyphs.end() ? target_glyph->second.type : "Other";
-        if (!decoded || decoded.GetValue()->empty() || !target_decoded || target.empty() ||
-            !OptionalString(alias, "type", type) ||
-            !context->m_library.aliases.emplace(name, target).second) {
+        const auto natural = Member(alias, "natural");
+        if (natural && !natural->is_boolean())
+            return LibraryError<std::unique_ptr<JianziContext>>("Alias natural must be a boolean.");
+        const bool natural_annotation = natural && natural->get<bool>();
+        if (!decoded || decoded.GetValue()->empty() || !target_decoded ||
+            !OptionalString(alias, "type", type) || !alias_names.insert(name).second) {
             return LibraryError<std::unique_ptr<JianziContext>>(
                 "Alias names and targets must be non-empty valid UTF-8 and names must be unique.");
         }
+        // Annotation-only names constrain track boundaries, not single-glyph
+        // natural parsing. Registering them here would create a self-reference.
+        if (natural_annotation) {
+            if (!target.empty())
+                return LibraryError<std::unique_ptr<JianziContext>>("Natural annotation alias target must be empty.");
+            continue;
+        }
+        if (target.empty())
+            return LibraryError<std::unique_ptr<JianziContext>>("Alias target must not be empty; enable natural explicitly.");
+        context->m_library.aliases.emplace(name, target);
         // A glyph shadows an identically named alias, including its category.
         if (context->m_library.glyphs.find(name) == context->m_library.glyphs.end())
             context->m_naturalList.push_back({name, type, decoded.GetValue()->size()});
@@ -732,66 +747,64 @@ Result<std::string> JianziLibrary::ParseNatural(const char* u8_str) const {
         return Result<std::string>::Success(std::string(u8_str));
     }
 
-    // 检索标记
-    std::vector<bool> input_marks(input_length, false);
-    std::vector<JianziInfo> info_list(input_length);
-
-    auto MarkInput = [&input, &input_marks, &info_list](const std::vector<JianziInfo>& input_list)
-        -> Result<void> {
-        for (auto& info : input_list) {
-            auto decoded_name = utf8::Decode(info.name);
-            if (!decoded_name) return Result<void>::Failure(*decoded_name.GetError());
-            const auto& info_name = *decoded_name.GetValue();
-            size_t info_length = info_name.length();
-            // 寻找所有点位
-            auto pos = input.find(info_name);
-            while (pos != input.npos) {
-                // 找到一个，先确认所有位置为空
-                bool occupied = false;
-                for (size_t i = pos; i < pos + info_length; ++i) {
-                    if (input_marks[i]) {
-                        occupied = true;
-                        break;
-                    }
-                }
-                if (occupied) {
-                    // 位置已被占用，寻找下一个
-                    pos = input.find(info_name, pos + info_length);
-                    continue;
-                }
-                // 标记占用
-                for (size_t i = pos; i < pos + info_length; ++i) {
-                    input_marks[i] = true;
-                }
-                info_list[pos] = info;
-                // 寻找下一个
-                pos = input.find(info_name, pos + info_length);
-            }
-        }
-        return Result<void>::Success();
+    // Compare complete segmentations rather than committing to a longest
+    // name at each position. Unknown codepoints dominate token count; when
+    // both tie, leaving a grace prefix separate preserves the complete action.
+    struct Candidate {
+        const JianziInfo* info;
+        std::u32string text;
     };
-
-    // 减字和别名统一按名称长度标记；完全同名时使用减字。
-    auto marked = MarkInput(m_context->m_naturalList);
-    if (!marked) return Result<std::string>::Failure(*marked.GetError());
-
-    // 未知字符仍保留为独立项。单独出现时可由字体 fallback；
-    // 与其他项组合时，Parse 会将最终结果标记为 Missing。
-    for (size_t i = 0; i < input_length; ++i) {
-        if (input_marks[i]) continue;
-        auto encoded = utf8::Encode(std::u32string(1, input[i]));
-        if (!encoded) return Result<std::string>::Failure(*encoded.GetError());
-        info_list[i] = {std::move(*encoded.GetValue()), "Other", 1};
-        input_marks[i] = true;
+    std::vector<Candidate> candidates;
+    for (const auto& info : m_context->m_naturalList) {
+        auto decoded = utf8::Decode(info.name);
+        if (!decoded) return Result<std::string>::Failure(*decoded.GetError());
+        candidates.push_back({&info, std::move(*decoded.GetValue())});
     }
-
-    // 把标记的空位移除，虽然可能比较耗时，但省去后续处理的麻烦
-    auto ws_iter = info_list.begin();
-    while (ws_iter != info_list.end()) {
-        if (ws_iter->name.empty()) {
-            ws_iter = info_list.erase(ws_iter);
+    struct Segmentation {
+        size_t unknown = 0;
+        size_t tokens = 0;
+        size_t non_grace = 0;
+        size_t next = 0;
+        const JianziInfo* info = nullptr;
+        bool reachable = false;
+    };
+    std::vector<Segmentation> best(input_length + 1);
+    best[input_length].reachable = true;
+    for (size_t position = input_length; position-- > 0;) {
+        auto consider = [&](const JianziInfo* info, size_t length) {
+            const auto& suffix = best[position + length];
+            if (!suffix.reachable) return;
+            Segmentation proposed = suffix;
+            proposed.unknown += info ? 0 : 1;
+            proposed.tokens += 1;
+            proposed.non_grace += info &&
+                (info->type == "GraceAbove" || info->type == "GraceSide") ? 0 : 1;
+            proposed.next = position + length;
+            proposed.info = info;
+            auto& current = best[position];
+            if (!current.reachable ||
+                std::tie(proposed.unknown, proposed.tokens, proposed.non_grace) <
+                std::tie(current.unknown, current.tokens, current.non_grace)) {
+                current = proposed;
+                current.reachable = true;
+            }
+        };
+        // Candidates keep the existing longest-name order as a deterministic
+        // final tie-breaker. Same-name glyphs already shadow aliases at load.
+        for (const auto& candidate : candidates) {
+            if (input.compare(position, candidate.text.size(), candidate.text) == 0)
+                consider(candidate.info, candidate.text.size());
+        }
+        consider(nullptr, 1);
+    }
+    std::vector<JianziInfo> info_list;
+    for (size_t position = 0; position < input_length; position = best[position].next) {
+        if (best[position].info) {
+            info_list.push_back(*best[position].info);
         } else {
-            ++ws_iter;
+            auto encoded = utf8::Encode(input.substr(position, 1));
+            if (!encoded) return Result<std::string>::Failure(*encoded.GetError());
+            info_list.push_back({std::move(*encoded.GetValue()), "Other", 1});
         }
     }
 
