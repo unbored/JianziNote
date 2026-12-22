@@ -3,8 +3,8 @@
 namespace qin {
 
 auto Jianzi::LayoutEngine::Evaluation::CollectAtoms(Item& item, std::vector<Item*>& atoms) -> void {
-    if (!item.op || item.op == '*') {
-        atoms.push_back(item.op ? item.first : &item);
+    if (item.op == Operation::Leaf || item.op == Operation::Capsule) {
+        atoms.push_back(item.op != Operation::Leaf ? item.first : &item);
         return;
     }
     CollectAtoms(*item.first, atoms);
@@ -13,8 +13,8 @@ auto Jianzi::LayoutEngine::Evaluation::CollectAtoms(Item& item, std::vector<Item
 
 auto Jianzi::LayoutEngine::Evaluation::RequiredHeight(const Item& item, float unit, int segments, bool skip_self) const -> float {
     if (subtree_aspect && !skip_self) unit *= item.limits.aspect_height;
-    if (!item.op || item.op == '*') {
-        const auto& leaf = item.op ? *item.first : item;
+    if (item.op == Operation::Leaf || item.op == Operation::Capsule) {
+        const auto& leaf = item.op != Operation::Leaf ? *item.first : item;
         const auto& p = leaf.placement.padding;
         const float reserved = leaf.constraints.reserved[T] + leaf.constraints.reserved[B];
         return (std::max(0.0f, segments - reserved) * p.body_ratio + reserved) * unit +
@@ -31,7 +31,7 @@ auto Jianzi::LayoutEngine::Evaluation::RequiredHeight(const Item& item, float un
 }
 
 auto Jianzi::LayoutEngine::Evaluation::MakeVerticalPlan(Item& item, const BoundingBox& box, bool allow_atom) -> std::optional<VerticalPlan> {
-    if (item.op == '*' && !allow_atom) return std::nullopt;
+    if (item.op == Operation::Capsule && !allow_atom) return std::nullopt;
     std::vector<Item*> atoms;
     CollectAtoms(item, atoms);
     bool active = false;
@@ -42,8 +42,8 @@ auto Jianzi::LayoutEngine::Evaluation::MakeVerticalPlan(Item& item, const Boundi
     if (!active) return std::nullopt;
     for (auto* leaf : atoms) {
         const auto& m = leaf->constraints.margins;
-        const float cropped = leaf->source->range.h - 2 * std::min(m[T], m[B]),
-                    frame_height = cropped > Epsilon() ? cropped : leaf->source->range.h;
+        const float cropped = leaf->source->glyph->range.h - 2 * std::min(m[T], m[B]),
+                    frame_height = cropped > Epsilon() ? cropped : leaf->source->glyph->range.h;
         const float body_ratio = leaf->topology.stacked_body && leaf->constraints.active_y && leaf->original.box.h > Epsilon()
                                    ? leaf->original.box.h / frame_height : 1;
         leaf->placement.padding = {
@@ -67,11 +67,11 @@ auto Jianzi::LayoutEngine::Evaluation::MakeVerticalPlan(Item& item, const Boundi
 
 auto Jianzi::LayoutEngine::Evaluation::ZeroPadding(const Item& item, float inherited) const -> Sides {
     Sides padding{};
-    if (!item.op) {
+    if (item.op == Operation::Leaf) {
         for (int side : {T, B}) {
             if (item.placement.segment_space[side]) continue;
             const float blank = item.constraints.outer[side]
-                                    ? std::max(0.0f, (item.source->has_range ? item.constraints.margins[side]
+                                    ? std::max(0.0f, (item.source->glyph->has_range ? item.constraints.margins[side]
                                                                            : config.zero_segment_edge_width) -
                                                          item.placement.exterior_credit[side])
                                     : 0;
@@ -79,7 +79,7 @@ auto Jianzi::LayoutEngine::Evaluation::ZeroPadding(const Item& item, float inher
         }
         return padding;
     }
-    if (item.op == '*') return ZeroPadding(*item.first, inherited);
+    if (item.op == Operation::Capsule) return ZeroPadding(*item.first, inherited);
     const auto a = ZeroPadding(*item.first, inherited), b = ZeroPadding(*item.second, inherited);
     if (Horizontal(item.op)) {
         padding[T] = std::max(a[T], b[T]);
@@ -108,7 +108,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
     for (float ratio : ratios) entry_weight *= Weight(ratio);
     if (reference_phase) item.placement.reference_entry_weight = entry_weight;
     else entry_weight = item.placement.reference_entry_weight;
-    if (!provisional && !plan && item.op) plan = MakeVerticalPlan(item, box);
+    if (!provisional && !plan && item.op != Operation::Leaf) plan = MakeVerticalPlan(item, box);
     const int layout_segments = plan ? plan->segments : item.effective;
     const auto offered = item.limits.aspect_height < 1 ? box : plan && plan->elastic_offer ? *plan->elastic_offer : box;
     if (plan) {
@@ -123,7 +123,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
         box.h = std::min(box.h, height);
     }
     item.placement.stack_offer.reset();
-    if (plan && (item.op == '/' || item.op == '^')) {
+    if (plan && (item.op == Operation::Vertical || item.op == Operation::VerticalHalf)) {
         const auto internal = [&](int side) {
             return std::all_of(item.topology.faces[side].begin(), item.topology.faces[side].end(),
                                [side](const Item* leaf) { return !leaf->constraints.outer[side]; });
@@ -157,7 +157,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
     item.placement.allocation = box;
     item.placement.ratios = ratios;
     item.placement.applied_plan = plan;
-    if (!item.op) {
+    if (item.op == Operation::Leaf) {
         if (item.base == 0) {
             const float inherited = zero_inherited.value_or(entry_weight);
             item.placement.zero_padding = ZeroPadding(item, inherited);
@@ -179,7 +179,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
                    child_zero ? child_zero : zero_inherited);
     };
     if (Horizontal(item.op)) {
-        const float split = item.op == '<' ? .33f : .5f;
+        const float split = item.op == Operation::Side ? .33f : .5f;
         // Parallel branches share a physical row height, not a
         // segment unit determined by the other branch's whitespace.
         auto child_plan = subtree_aspect ? std::optional<VerticalPlan>{} : plan;
@@ -191,7 +191,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
                           b_box{box.x + box.w * split, box.y, box.w * (1 - split), box.h};
         descend(a, a_box, std::nullopt, subtree_aspect ? MakeVerticalPlan(a, a_box, true) : child_plan, subtree_aspect);
         descend(b, b_box, std::nullopt, subtree_aspect ? MakeVerticalPlan(b, b_box, true) : child_plan, subtree_aspect);
-    } else if (item.op == '*') {
+    } else if (item.op == Operation::Capsule) {
         if (plan) {
             a.placement.allocation = box;
             a.placement.ratios = ratios;
@@ -199,9 +199,9 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
             a.placement.slack_allocation = BoundingBox{box.x, offered.y, box.w, offered.h};
         } else
             Distribute(a, box, ratios, provisional);
-        const auto& cap = *a.source->capsule;
+        const auto& cap = *a.source->glyph->capsule;
         const float ratio =
-            !a.source->fixed_outline && a.effective > 0 && item.effective > 0 ? static_cast<float>(a.effective) / item.effective : 1;
+            !a.source->glyph->fixed_outline && a.effective > 0 && item.effective > 0 ? static_cast<float>(a.effective) / item.effective : 1;
         const auto& host = a.original.box;
         const float top = host.y, bottom = host.y + host.h;
         auto adjusted = cap;
@@ -210,7 +210,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
         if (!provisional) {
             a.placement.capsule_ratio = ratio;
             a.placement.capsule_adjusted = true;
-            a.placement.adjusted = a.source->strokes;
+            a.placement.adjusted = a.source->glyph->strokes;
             for (auto& stroke : a.placement.adjusted) {
                 const auto original = stroke.vertice;
                 std::vector<double> along(original.size(), 0);
@@ -249,9 +249,9 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
             }
             a.placement.adjusted_capsule = adjusted;
         }
-        const auto& f = a.source->range;
-        const Point2f start = a.source->fixed_outline ? adjusted.tl : box * Point2f{(adjusted.tl.x - f.x) / f.w, (adjusted.tl.y - f.y) / f.h},
-                      end = a.source->fixed_outline ? adjusted.br : box * Point2f{(adjusted.br.x - f.x) / f.w, (adjusted.br.y - f.y) / f.h};
+        const auto& f = a.source->glyph->range;
+        const Point2f start = a.source->glyph->fixed_outline ? adjusted.tl : Transform::FromBox(box).Apply(Point2f{(adjusted.tl.x - f.x) / f.w, (adjusted.tl.y - f.y) / f.h}),
+                      end = a.source->glyph->fixed_outline ? adjusted.br : Transform::FromBox(box).Apply(Point2f{(adjusted.br.x - f.x) / f.w, (adjusted.br.y - f.y) / f.h});
         descend(b, {start.x, start.y, std::max(0.0f, end.x - start.x), std::max(0.0f, end.y - start.y)},
                 std::nullopt, std::nullopt, true);
     } else if (a.constraints.base_tree == 0 || b.constraints.base_tree == 0) {
@@ -287,7 +287,7 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
             lower{plan->unit * stretch, b.effective, std::nullopt};
         const float ha = RequiredHeight(a, upper.unit, a.effective),
                     hb = RequiredHeight(b, lower.unit, b.effective);
-        const int base_a = item.op == '^' ? std::max(0, item.constraints.above - a.constraints.extra) : a.constraints.base_tree;
+        const int base_a = item.op == Operation::VerticalHalf ? std::max(0, item.constraints.above - a.constraints.extra) : a.constraints.base_tree;
         const auto total_base = static_cast<std::int64_t>(base_a) + b.constraints.base_tree;
         const float ratio = total_base > 0 ? static_cast<float>(base_a) / total_base : .5f;
         descend(a, {box.x, box.y, box.w, ha}, ratio, upper);
@@ -301,23 +301,24 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
 }
 
 auto Jianzi::LayoutEngine::Evaluation::Fit(Item& leaf, bool preserve) -> void {
-    if (leaf.source->fixed_outline) {
+    if (leaf.source->glyph->fixed_outline) {
         leaf.placement.transform = {0, 0, 1, 1};
         leaf.placement.fitted_bounds = leaf.original.box;
         leaf.placement.weight = 1; leaf.placement.fitted = true;
-        output.outline.insert(output.outline.end(), leaf.source->outline.begin(), leaf.source->outline.end());
+        leaf.placement.drawable = true;
         return;
     }
-    const auto& source = leaf.placement.capsule_adjusted ? leaf.placement.adjusted : leaf.source->strokes;
-    const Capsule* cap = leaf.placement.adjusted_capsule ? &*leaf.placement.adjusted_capsule : leaf.source->capsule.get();
+    const auto& source = leaf.placement.capsule_adjusted ? leaf.placement.adjusted : leaf.source->glyph->strokes;
+    const auto& capsule = leaf.placement.adjusted_capsule ? leaf.placement.adjusted_capsule : leaf.source->glyph->capsule;
+    const Capsule* cap = capsule ? &*capsule : nullptr;
     const auto envelope = Envelope(source, cap);
     if (envelope.empty) return;
     const auto& raw = envelope.box;
     const auto& original = leaf.original.box;
     auto box = leaf.placement.allocation;
-    const auto& range = leaf.source->range;
+    const auto& range = leaf.source->glyph->range;
     const bool planned = !preserve && leaf.placement.vertical_slot.has_value();
-    auto margin = root->op && !preserve ? leaf.constraints.margins : Sides{};
+    auto margin = root->op != Operation::Leaf && !preserve ? leaf.constraints.margins : Sides{};
     const bool nx = leaf.constraints.active_x && !preserve, ny = leaf.constraints.active_y && !preserve, zero = leaf.base == 0;
     if (zero) margin[T] = margin[B] = 0;
     if (nx) margin[L] = margin[R] = std::min(margin[L], margin[R]);
@@ -558,21 +559,17 @@ auto Jianzi::LayoutEngine::Evaluation::Fit(Item& leaf, bool preserve) -> void {
     leaf.placement.weight = weight;
     leaf.placement.fitted_bounds = {x, y, w, h};
     leaf.placement.fitted = true;
-    if ((raw.w > Epsilon() && w <= Epsilon()) || (raw.h > Epsilon() && h <= Epsilon())) return;
-    for (auto stroke : source) {
-        stroke.width *= weight;
-        for (auto& vertex : stroke.vertice) vertex.pt = leaf.placement.transform * vertex.pt;
-        output.strokes.push_back(std::move(stroke));
-    }
+    leaf.placement.drawable = !((raw.w > Epsilon() && w <= Epsilon()) || (raw.h > Epsilon() && h <= Epsilon()));
+    leaf.placement.draw_transform = leaf.placement.transform;
 }
 
 auto Jianzi::LayoutEngine::Evaluation::FittedRange(const Item& item) const -> std::optional<BoundingBox> {
-    if (item.op == '*') return FittedRange(*item.first);
-    if (!item.op) {
+    if (item.op == Operation::Capsule) return FittedRange(*item.first);
+    if (item.op == Operation::Leaf) {
         if (!item.placement.fitted) return std::nullopt;
-        const auto& r = item.source->range;
-        const auto start = item.placement.transform * Point2f{r.x, r.y};
-        return BoundingBox{start.x, start.y, item.placement.transform.w * r.w, item.placement.transform.h * r.h};
+        const auto& r = item.source->glyph->range;
+        const auto start = item.placement.transform.Apply(Point2f{r.x, r.y});
+        return BoundingBox{start.x, start.y, item.placement.transform.sx * r.w, item.placement.transform.sy * r.h};
     }
     const auto a = FittedRange(*item.first), b = FittedRange(*item.second);
     if (!a) return b;
@@ -584,26 +581,26 @@ auto Jianzi::LayoutEngine::Evaluation::FittedRange(const Item& item) const -> st
 
 auto Jianzi::LayoutEngine::Evaluation::ShiftPlacedTree(Item& item, float dx) -> void {
     item.placement.allocation.x += dx;
-    if (item.op) {
+    if (item.op != Operation::Leaf) {
         ShiftPlacedTree(*item.first, dx);
         ShiftPlacedTree(*item.second, dx);
     } else if (item.placement.fitted) {
-        item.placement.transform.x += dx;
+        item.placement.transform.tx += dx;
         item.placement.fitted_bounds.x += dx;
     }
 }
 
 auto Jianzi::LayoutEngine::Evaluation::Place(Item& item) -> void {
-    if (!item.op) {
+    if (item.op == Operation::Leaf) {
         Fit(item);
         return;
     }
-    if (item.op == '*') {
+    if (item.op == Operation::Capsule) {
         auto& host = *item.first;
         Fit(host, &item == root && (!subtree_aspect || (scope_width == 1 && scope_height == 1)));
-        const auto& cap = host.placement.adjusted_capsule ? *host.placement.adjusted_capsule : *host.source->capsule;
+        const auto& cap = host.placement.adjusted_capsule ? *host.placement.adjusted_capsule : *host.source->glyph->capsule;
         if (host.placement.fitted) {
-            const auto tl = host.placement.transform * cap.tl, br = host.placement.transform * cap.br;
+            const auto tl = host.placement.transform.Apply(cap.tl), br = host.placement.transform.Apply(cap.br);
             const BoundingBox box{tl.x, tl.y, std::max(0.0f, br.x - tl.x), std::max(0.0f, br.y - tl.y)};
             const float before = Area(item.second->placement.allocation);
             auto ratios = item.second->placement.ratios;
@@ -625,7 +622,6 @@ auto Jianzi::LayoutEngine::Evaluation::Place(Item& item) -> void {
             Place(*item.second);
         }
     } else {
-        const auto first_stroke = output.strokes.size();
         Place(*item.first);
         Place(*item.second);
         if (item.topology.center_group) {
@@ -634,9 +630,42 @@ auto Jianzi::LayoutEngine::Evaluation::Place(Item& item) -> void {
             const float dx = item.placement.allocation.x + item.placement.allocation.w / 2 - range->x - range->w / 2;
             ShiftPlacedTree(*item.first, dx);
             ShiftPlacedTree(*item.second, dx);
-            for (size_t i = first_stroke; i < output.strokes.size(); ++i)
-                for (auto& vertex : output.strokes[i].vertice) vertex.pt.x += dx;
+            item.placement.center_shift = dx;
         }
+    }
+}
+
+auto Jianzi::LayoutEngine::Evaluation::Emit(const Item& item, std::vector<float>& center_shifts) -> void {
+    if (item.op != Operation::Leaf) {
+        const auto shift = item.placement.center_shift;
+        if (shift) center_shifts.push_back(*shift);
+        Emit(*item.first, center_shifts);
+        // Capsule content is only placed if the host's frame could be fitted.
+        if (item.op != Operation::Capsule || item.first->placement.fitted)
+            Emit(*item.second, center_shifts);
+        if (shift) center_shifts.pop_back();
+        return;
+    }
+
+    if (!item.placement.drawable) return;
+    const auto& glyph = *item.source->glyph;
+    if (glyph.fixed_outline) {
+        output.outline.insert(output.outline.end(), glyph.outline.begin(), glyph.outline.end());
+        return;
+    }
+
+    const auto& placed = item.placement;
+    const auto& source = placed.capsule_adjusted ? placed.adjusted : glyph.strokes;
+    for (auto stroke : source) {
+        stroke.width *= placed.weight;
+        for (auto& vertex : stroke.vertice) {
+            vertex.pt = placed.draw_transform.Apply(vertex.pt);
+            // Preserve the old rounding order: fit the point, then add each
+            // enclosing column's shift from innermost to outermost.
+            for (auto shift = center_shifts.rbegin(); shift != center_shifts.rend(); ++shift)
+                vertex.pt.x += *shift;
+        }
+        output.strokes.push_back(std::move(stroke));
     }
 }
 

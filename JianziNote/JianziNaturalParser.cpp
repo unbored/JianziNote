@@ -142,8 +142,8 @@ Result<std::string> JianziLibrary::ParseNaturalImpl(const char* u8_str, ParseSta
             if (!current && (current.GetError()->code == JianziErrorCode::AliasCycle ||
                              state.expansions > ParseState::ExpansionLimit))
                 return Result<std::string>::Failure(*current.GetError());
-            if (current && current.GetValue()->m_node && !current.GetValue()->m_node->operation &&
-                current.GetValue()->m_node->capsule) {
+            if (current && current.GetValue()->m_node && current.GetValue()->m_node->glyph &&
+                current.GetValue()->m_node->glyph->capsule) {
                 ret += "*";
                 if (info_list[pos].type == "Number") {
                     pos = ProcessNumbers(pos, info_list.size());

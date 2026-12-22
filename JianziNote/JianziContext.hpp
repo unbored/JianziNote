@@ -7,7 +7,7 @@
 #include <optional>
 #include <unordered_map>
 #include <nlohmann/json_fwd.hpp>
-#include "Jianzi.hpp"
+#include "JianziGlyph.hpp"
 
 namespace qin {
 
@@ -18,18 +18,6 @@ struct JianziInfo {
 };
 
 struct Jianzi::LibraryData {
-    struct Glyph {
-        std::string type = "Other";
-        BorderFlags border_flags;
-        int vertical_segments = 1;
-        std::optional<Capsule> capsule;
-        BoundingBox range;
-        bool has_range = false;
-        bool fixed_outline = false;
-        std::vector<PathData> outline;
-        std::vector<Stroke> strokes;
-    };
-
     std::unordered_map<std::string, Glyph> glyphs;
     std::unordered_map<std::string, std::string> aliases;
 };

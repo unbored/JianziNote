@@ -71,6 +71,37 @@ class Jianzi {
     BottomAvoidance bottom_mode = BottomAvoidance::Segment; // b 为 true 时有效
   };
 
+  enum class LayoutDiagnosticCode { AspectUnresolved, AspectFallback };
+  struct LayoutDiagnostic {
+    LayoutDiagnosticCode code;
+    std::string message;
+  };
+
+  // Immutable snapshot in design coordinates; rendering requires the
+  // producing library to remain alive. Use the same snapshot for metrics
+  // and rendering to avoid running the layout solver twice.
+  class LayoutResult {
+   public:
+    Result<std::vector<PathData>> RenderPath() const;
+    int GetSegments() const noexcept { return m_segments; }
+    BorderFlags GetBorderFlags() const noexcept { return m_flags; }
+    const std::vector<LayoutDiagnostic>& GetDiagnostics() const noexcept { return m_diagnostics; }
+    const std::vector<Stroke>& GetStrokes() const noexcept { return m_strokes; }
+    const std::vector<PathData>& GetOutline() const noexcept { return m_outline; }
+
+   private:
+    friend class Jianzi;
+    explicit LayoutResult(const JianziContext& context) : m_context(&context) {}
+    const JianziContext* m_context;
+    int m_segments = 0;
+    BorderFlags m_flags;
+    std::vector<LayoutDiagnostic> m_diagnostics;
+    std::vector<Stroke> m_strokes;
+    std::vector<PathData> m_outline;
+  };
+
+  Result<LayoutResult> GetLayout() const;
+
   // 获取名称。减字名称会根据运算变化
   const char *GetName() const;
 
@@ -85,6 +116,9 @@ class Jianzi {
 
  protected:
   struct LibraryData;
+  struct Glyph;
+  enum class Operation { Leaf, Horizontal, HorizontalGap, Side, Vertical, VerticalHalf, Capsule };
+  static Operation OperationFromSymbol(char32_t symbol);
 
   struct Layout {
     float units_per_em = 1000.0f;
@@ -119,16 +153,9 @@ class Jianzi {
     Node &operator=(const Node &other);
     Node(Node &&other) noexcept = default;
     Node &operator=(Node &&other) noexcept = default;
-    char operation = 0;
+    Operation operation = Operation::Leaf;
     std::string name;
-    BoundingBox range;
-    bool has_range = false;
-    bool fixed_outline = false;
-    std::vector<PathData> outline;
-    BorderFlags flags;
-    int segments = 1;
-    std::unique_ptr<Capsule> capsule;
-    std::vector<Stroke> strokes;
+    const Glyph* glyph = nullptr;
     std::unique_ptr<Node> first;
     std::unique_ptr<Node> second;
   };
@@ -138,7 +165,7 @@ class Jianzi {
     std::vector<PathData> outline;
     BorderFlags flags;
     int segments = 0;
-    std::vector<std::string> diagnostics;
+    std::vector<LayoutDiagnostic> diagnostics;
     bool aspect_unresolved = false;
     bool aspect_fallback = false;
   };
@@ -160,9 +187,10 @@ class Jianzi {
 
   explicit Jianzi(const JianziContext &context);
   Jianzi(const JianziContext &context, const char *u8_ch);
+  static char SymbolFromOperation(Operation operation);
   bool HasSameContext(const Jianzi &other) const noexcept;
-  Jianzi MakeMissingCombination(const Jianzi &other, char operation) const;
-  Result<Jianzi> Combine(const Jianzi &other, char operation) const;
+  Jianzi MakeMissingCombination(const Jianzi &other, Operation operation) const;
+  Result<Jianzi> Combine(const Jianzi &other, Operation operation) const;
   void CopyData(const Jianzi &other);
   void MoveData(Jianzi &&other);
 

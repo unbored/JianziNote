@@ -3,11 +3,13 @@
 namespace qin {
 
 auto Jianzi::LayoutEngine::Evaluation::Solve() -> void {
-    output.strokes.clear();
-    output.outline.clear();
     output.diagnostics.clear();
     output.aspect_unresolved = false;
-    for (auto& item : items) { item->placement.fitted = false; item->ink.placed_ink.reset(); }
+    for (auto& item : items) {
+        item->placement.fitted = item->placement.drawable = false;
+        item->placement.center_shift.reset();
+        item->ink.placed_ink.reset();
+    }
     Distribute(*root, subtree_aspect && aspect_scope == root ? ScopeFrame() : BoundingBox{});
     Place(*root);
 }
@@ -36,16 +38,16 @@ auto Jianzi::LayoutEngine::Evaluation::EvaluatePhase() -> void {
 }
 
 auto Jianzi::LayoutEngine::Evaluation::InkBounds(Item& leaf, bool original) -> const Bounds* {
-    if (!renderer || leaf.source->fixed_outline) return nullptr;
+    if (!renderer || leaf.source->glyph->fixed_outline) return nullptr;
     auto& cached = original ? leaf.ink.source_ink : leaf.ink.placed_ink;
     if (cached || (original && leaf.ink.source_ink_checked)) return cached ? &*cached : nullptr;
     if (original) leaf.ink.source_ink_checked = true;
-    auto strokes = original || !leaf.placement.capsule_adjusted ? leaf.source->strokes : leaf.placement.adjusted;
+    auto strokes = original || !leaf.placement.capsule_adjusted ? leaf.source->glyph->strokes : leaf.placement.adjusted;
     for (auto& stroke : strokes) {
         if (!renderer->Contains(stroke.desc)) return nullptr;
         if (!original) {
             stroke.width *= leaf.placement.weight;
-            for (auto& vertex : stroke.vertice) vertex.pt = leaf.placement.transform * vertex.pt;
+            for (auto& vertex : stroke.vertice) vertex.pt = leaf.placement.transform.Apply(vertex.pt);
         }
     }
     auto paths = renderer->Render(strokes);
@@ -59,10 +61,10 @@ auto Jianzi::LayoutEngine::Evaluation::FlatNeed() const -> double {
     double needed = 1;
     for (const auto& entry : items) {
         const auto& leaf = *entry;
-        if (leaf.op || !leaf.placement.fitted || leaf.source->fixed_outline || !leaf.base) continue;
+        if (leaf.op != Operation::Leaf || !leaf.placement.fitted || leaf.source->glyph->fixed_outline || !leaf.base) continue;
         const auto& original = leaf.original.box;
-        const double sx = original.w > Epsilon() ? leaf.placement.fitted_bounds.w / original.w : leaf.placement.transform.w,
-                     sy = original.h > Epsilon() ? leaf.placement.fitted_bounds.h / original.h : leaf.placement.transform.h;
+        const double sx = original.w > Epsilon() ? leaf.placement.fitted_bounds.w / original.w : leaf.placement.transform.sx,
+                     sy = original.h > Epsilon() ? leaf.placement.fitted_bounds.h / original.h : leaf.placement.transform.sy;
         if (sy > Epsilon()) needed = std::max(needed, sx / sy / config.aspect_limit);
     }
     return needed;
@@ -79,7 +81,7 @@ auto Jianzi::LayoutEngine::Evaluation::ConsumeExteriorWhitespace() -> bool {
     std::vector<Item*> guards, eligible;
     for (const auto& entry : items) {
         auto& leaf = *entry;
-        if (leaf.op || !leaf.placement.fitted || leaf.source->fixed_outline || !contained(InkBounds(leaf))) continue;
+        if (leaf.op != Operation::Leaf || !leaf.placement.fitted || leaf.source->glyph->fixed_outline || !contained(InkBounds(leaf))) continue;
         guards.push_back(&leaf);
         if (leaf.base > 0 && contained(InkBounds(leaf, true))) eligible.push_back(&leaf);
     }
@@ -87,7 +89,7 @@ auto Jianzi::LayoutEngine::Evaluation::ConsumeExteriorWhitespace() -> bool {
         for (auto* leaf : guards) if (!contained(InkBounds(*leaf))) return false;
         for (const auto& entry : items) {
             const auto& leaf = *entry;
-            if (leaf.op || !leaf.placement.fitted || leaf.source->fixed_outline) continue;
+            if (leaf.op != Operation::Leaf || !leaf.placement.fitted || leaf.source->glyph->fixed_outline) continue;
             if (leaf.placement.fitted_bounds.w <= Epsilon() || (leaf.base > 0 && leaf.placement.fitted_bounds.h <= Epsilon())) return false;
         }
         return true;
@@ -159,11 +161,11 @@ auto Jianzi::LayoutEngine::Evaluation::SolveAspectPhase() -> void {
         std::vector<std::pair<Item*, double>> heights;
         for (const auto& entry : items) {
             auto& leaf = *entry;
-            if (leaf.op || !leaf.placement.fitted || leaf.source->fixed_outline || leaf.base == 0 || !leaf.topology.aspect_owner)
+            if (leaf.op != Operation::Leaf || !leaf.placement.fitted || leaf.source->glyph->fixed_outline || leaf.base == 0 || !leaf.topology.aspect_owner)
                 continue;
             const auto& original = leaf.original.box;
-            const double sx = original.w > Epsilon() ? leaf.placement.fitted_bounds.w / original.w : leaf.placement.transform.w,
-                         sy = original.h > Epsilon() ? leaf.placement.fitted_bounds.h / original.h : leaf.placement.transform.h;
+            const double sx = original.w > Epsilon() ? leaf.placement.fitted_bounds.w / original.w : leaf.placement.transform.sx,
+                         sy = original.h > Epsilon() ? leaf.placement.fitted_bounds.h / original.h : leaf.placement.transform.sy;
             if (sx <= Epsilon() || sy <= Epsilon()) { worst = std::numeric_limits<double>::infinity(); continue; }
             const double ratio = sx / sy;
             worst = std::max({worst, ratio / config.aspect_limit, 1 / (ratio * config.aspect_limit)});
@@ -228,14 +230,14 @@ auto Jianzi::LayoutEngine::Evaluation::SolveAspectPhase() -> void {
     if (!converged && best && best->worst <= 1 + 10 * AspectTolerance()) converged = true;
     if (!converged) {
         output.aspect_unresolved = true;
-        Warn("Subtree aspect constraints cannot all be satisfied with the required retreat and rigid spacing; adjust the composition or aspect limit.");
+        Warn(LayoutDiagnosticCode::AspectUnresolved, "Subtree aspect constraints cannot all be satisfied with the required retreat and rigid spacing; adjust the composition or aspect limit.");
     }
 }
 
 auto Jianzi::LayoutEngine::Evaluation::HasDegenerateGeometry() const -> bool {
     for (const auto& entry : items) {
         const auto& leaf = *entry;
-        if (leaf.op || !leaf.placement.fitted || leaf.source->fixed_outline || leaf.original.empty) continue;
+        if (leaf.op != Operation::Leaf || !leaf.placement.fitted || leaf.source->glyph->fixed_outline || leaf.original.empty) continue;
         if ((leaf.original.box.w > Epsilon() && leaf.placement.fitted_bounds.w <= Epsilon()) ||
             (leaf.base > 0 && leaf.original.box.h > Epsilon() && leaf.placement.fitted_bounds.h <= Epsilon())) return true;
     }

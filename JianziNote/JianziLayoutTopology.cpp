@@ -2,9 +2,10 @@
 
 namespace qin {
 
-auto Jianzi::LayoutEngine::Evaluation::Warn(std::string message) -> void {
-    if (std::find(output.diagnostics.begin(), output.diagnostics.end(), message) == output.diagnostics.end())
-        output.diagnostics.push_back(std::move(message));
+auto Jianzi::LayoutEngine::Evaluation::Warn(LayoutDiagnosticCode code, std::string message) -> void {
+    if (std::none_of(output.diagnostics.begin(), output.diagnostics.end(),
+                     [code](const LayoutDiagnostic& warning) { return warning.code == code; }))
+        output.diagnostics.push_back({code, std::move(message)});
 }
 
 auto Jianzi::LayoutEngine::Evaluation::ScopeFrame() const -> BoundingBox {
@@ -12,8 +13,8 @@ auto Jianzi::LayoutEngine::Evaluation::ScopeFrame() const -> BoundingBox {
 }
 
 auto Jianzi::LayoutEngine::Evaluation::AssignAspectOwners(Item& item, Item* owner) -> void {
-    if (item.op) {
-        if (!owner && (Horizontal(item.op) || item.op == '*')) owner = &item;
+    if (item.op != Operation::Leaf) {
+        if (!owner && (Horizontal(item.op) || item.op == Operation::Capsule)) owner = &item;
         AssignAspectOwners(*item.first, owner);
         AssignAspectOwners(*item.second, owner);
     } else item.topology.aspect_owner = owner ? owner : &item;
@@ -103,7 +104,7 @@ auto Jianzi::LayoutEngine::Evaluation::Weight(float ratio) const -> float {
 }
 
 auto Jianzi::LayoutEngine::Evaluation::CapsuleExposed(const Item& host) -> std::array<bool, 4> {
-    const auto& cap = *host.source->capsule;
+    const auto& cap = *host.source->glyph->capsule;
     const auto& box = host.original.box;
     return {host.original.empty || cap.tl.y <= box.y + 1e-7f,
             host.original.empty || cap.br.y >= box.y + box.h - 1e-7f,
@@ -112,8 +113,8 @@ auto Jianzi::LayoutEngine::Evaluation::CapsuleExposed(const Item& host) -> std::
 }
 
 auto Jianzi::LayoutEngine::Evaluation::InheritCapsuleExterior(Item& item) -> void {
-    if (!item.op) return;
-    if (item.op == '*') {
+    if (item.op == Operation::Leaf) return;
+    if (item.op == Operation::Capsule) {
         const auto exposed = CapsuleExposed(*item.first);
         for (int side = 0; side < 4; ++side)
             if (item.first->constraints.outer[side] && exposed[side])
@@ -128,12 +129,12 @@ auto Jianzi::LayoutEngine::Evaluation::InheritCapsuleExterior(Item& item) -> voi
 
 auto Jianzi::LayoutEngine::Evaluation::MarkColumnCenters(Item& item, bool centered,
                        std::optional<float> shared_margin) -> void {
-    if (!item.op) {
+    if (item.op == Operation::Leaf) {
         item.topology.center_x = centered;
         item.topology.center_margin = shared_margin;
         return;
     }
-    if (item.op == '*') {
+    if (item.op == Operation::Capsule) {
         // The filled host is one external participant. Its contents
         // establish their own alignment inside the transformed capsule.
         item.first->topology.center_x = centered;
@@ -148,8 +149,8 @@ auto Jianzi::LayoutEngine::Evaluation::MarkColumnCenters(Item& item, bool center
         MarkColumnCenters(*item.second);
         return;
     }
-    const bool center = centered || item.op == '/';
-    if (item.op == '/') {
+    const bool center = centered || item.op == Operation::Vertical;
+    if (item.op == Operation::Vertical) {
         float minimum = shared_margin.value_or(std::numeric_limits<float>::infinity());
         for (int side : {L, R})
             for (const auto* leaf : item.topology.faces[side])
@@ -161,8 +162,8 @@ auto Jianzi::LayoutEngine::Evaluation::MarkColumnCenters(Item& item, bool center
 }
 
 auto Jianzi::LayoutEngine::Evaluation::CollectVerticalAtoms(Item& item, std::vector<Item*>& atoms) -> void {
-    if (!item.op || item.op == '*') {
-        atoms.push_back(item.op ? item.first : &item);
+    if (item.op == Operation::Leaf || item.op == Operation::Capsule) {
+        atoms.push_back(item.op != Operation::Leaf ? item.first : &item);
         return;
     }
     if (Horizontal(item.op)) return;
@@ -171,8 +172,8 @@ auto Jianzi::LayoutEngine::Evaluation::CollectVerticalAtoms(Item& item, std::vec
 }
 
 auto Jianzi::LayoutEngine::Evaluation::MarkStackBodies(Item& item) -> void {
-    if (!item.op) return;
-    if (item.op == '/' || item.op == '^') {
+    if (item.op == Operation::Leaf) return;
+    if (item.op == Operation::Vertical || item.op == Operation::VerticalHalf) {
         std::vector<Item*> atoms;
         CollectVerticalAtoms(item, atoms);
         if (atoms.size() > 1)
@@ -187,29 +188,31 @@ auto Jianzi::LayoutEngine::Evaluation::Build(const Node& source) -> Item* {
     auto* item = items.back().get();
     item->source = &source;
     item->op = source.operation;
-    if (!item->op) {
-        item->flags = source.flags;
-        item->original = Envelope(source.strokes, source.capsule.get(), source.fixed_outline ? &source.outline : nullptr);
+    if (item->op == Operation::Leaf) {
+        const auto& glyph = *source.glyph;
+        item->flags = glyph.border_flags;
+        item->original = Envelope(glyph.strokes, glyph.capsule ? &*glyph.capsule : nullptr,
+                                  glyph.fixed_outline ? &glyph.outline : nullptr);
         const auto& b = item->original.box;
-        const auto& f = source.range;
+        const auto& f = glyph.range;
         item->constraints.margins = {std::max(0.0f, b.y - f.y), std::max(0.0f, f.y + f.h - b.y - b.h),
                          std::max(0.0f, b.x - f.x), std::max(0.0f, f.x + f.w - b.x - b.w)};
-        item->base = item->effective = std::max(0, source.segments);
+        item->base = item->effective = std::max(0, glyph.vertical_segments);
         item->constraints.base_tree = item->base;
         for (int side = 0; side < 4; ++side) item->topology.faces[side] = {item};
-        for (const auto& stroke : source.strokes) item->max_width = std::max(item->max_width, stroke.width);
+        for (const auto& stroke : glyph.strokes) item->max_width = std::max(item->max_width, stroke.width);
         return item;
     }
     item->first = Build(*source.first);
     item->second = Build(*source.second);
     auto *a = item->first, *b = item->second;
-    if (item->op == '*' && !a->source->capsule) item->op = '/';
-    if (item->op == '*') {
-        if (a->op) {
+    if (item->op == Operation::Capsule && (!a->source->glyph || !a->source->glyph->capsule)) item->op = Operation::Vertical;
+    if (item->op == Operation::Capsule) {
+        if (a->op != Operation::Leaf) {
             error = "Capsule host must be a single glyph.";
             return item;
         }
-        const auto& cap = *a->source->capsule;
+        const auto& cap = *a->source->glyph->capsule;
         const auto exposed = CapsuleExposed(*a);
         for (int side = 0; side < 4; ++side) {
             item->topology.faces[side] = a->topology.faces[side];
@@ -249,7 +252,7 @@ auto Jianzi::LayoutEngine::Evaluation::SegmentCount(std::int64_t value) -> int {
 }
 
 auto Jianzi::LayoutEngine::Evaluation::Measure(Item& item) -> int {
-    if (!item.op) {
+    if (item.op == Operation::Leaf) {
         item.effective = SegmentCount(static_cast<std::int64_t>(item.base) +
                                       static_cast<int>(item.constraints.reserved[T] + item.constraints.reserved[B]));
         item.constraints.extra = item.effective - item.base;
@@ -260,15 +263,15 @@ auto Jianzi::LayoutEngine::Evaluation::Measure(Item& item) -> int {
     const int ca = Measure(a), cb = Measure(b);
     if (Horizontal(item.op))
         item.effective = std::max(ca, cb);
-    else if (item.op == '*' && a.source->fixed_outline)
+    else if (item.op == Operation::Capsule && a.source->glyph->fixed_outline)
         item.effective = ca;
-    else if (item.op == '*')
+    else if (item.op == Operation::Capsule)
         item.effective =
-            SegmentCount(static_cast<std::int64_t>(ca) + std::max(cb, a.source->capsule->v_segments) -
-                         a.source->capsule->v_segments);
+            SegmentCount(static_cast<std::int64_t>(ca) + std::max(cb, a.source->glyph->capsule->v_segments) -
+                         a.source->glyph->capsule->v_segments);
     else {
         item.constraints.above = ca;
-        if (item.op == '^' && a.constraints.base_tree > 0 && b.constraints.base_tree > 0)
+        if (item.op == Operation::VerticalHalf && a.constraints.base_tree > 0 && b.constraints.base_tree > 0)
             item.constraints.above = SegmentCount(
                 static_cast<std::int64_t>(std::max(std::min(a.constraints.base_tree, b.constraints.base_tree),
                                                    static_cast<int>(std::round(b.constraints.base_tree * .3f)))) +
@@ -393,7 +396,7 @@ auto Jianzi::LayoutEngine::Evaluation::Resolve() -> bool {
                         b.constraints.coefficients[relation.side_b] = std::max(
                             b.constraints.coefficients[relation.side_b], b.base == 0 && vertical ? 0.0f : coefficient);
                     } else {
-                        const bool special = relation.node->op == '|';
+                        const bool special = relation.node->op == Operation::HorizontalGap;
                         const float coefficient = conflict   ? (relation.horizontal ? 1.0f : 0.0f)
                                                   : fa != fb ? .5f
                                                              : .25f;
@@ -411,10 +414,11 @@ auto Jianzi::LayoutEngine::Evaluation::Resolve() -> bool {
 }
 
 auto Jianzi::LayoutEngine::Evaluation::CheckFixedRoot(const Node& node, bool allowed) -> bool {
-    if (node.fixed_outline) return allowed && !node.outline.empty();
-    if (!node.operation) return true;
-    if (allowed && node.operation == '*' && node.first->fixed_outline)
-        return node.first->capsule && CheckFixedRoot(*node.first) && CheckFixedRoot(*node.second, false);
+    if (node.operation == Operation::Leaf)
+        return node.glyph && (!node.glyph->fixed_outline || (allowed && !node.glyph->outline.empty()));
+    if (!node.first || !node.second) return false;
+    if (allowed && node.operation == Operation::Capsule && node.first->glyph && node.first->glyph->fixed_outline)
+        return node.first->glyph->capsule && CheckFixedRoot(*node.first) && CheckFixedRoot(*node.second, false);
     return CheckFixedRoot(*node.first, false) && CheckFixedRoot(*node.second, false);
 }
 

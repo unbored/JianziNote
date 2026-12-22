@@ -6,32 +6,15 @@
 #include "JianziContext.hpp"
 #include "JianziParseInput.hpp"
 #include "Utf8.hpp"
-#include <functional>
 #include <map>
 #include <stack>
 
 namespace qin {
 
 namespace {
-struct JianziOperator {
-    std::function<Result<Jianzi>(const Jianzi&, const Jianzi&)> op;
-    size_t priority;
-};
-
-const std::map<char32_t, JianziOperator> c_jianzi_operators = {
-    {U'(', {{}, 0}},
-    {U')', {{}, 0}},
-    {U'\'', {{}, 0}},
-
-    {U'^', {[](const Jianzi& j1, const Jianzi& j2) { return j1 ^ j2; }, 1}},
-
-    {U'|', {[](const Jianzi& j1, const Jianzi& j2) { return j1 | j2; }, 2}},
-
-    {U'&', {[](const Jianzi& j1, const Jianzi& j2) { return j1 & j2; }, 4}},
-    {U'<', {[](const Jianzi& j1, const Jianzi& j2) { return j1 < j2; }, 3}},
-    {U'/', {[](const Jianzi& j1, const Jianzi& j2) { return j1 / j2; }, 3}},
-
-    {U'*', {[](const Jianzi& j1, const Jianzi& j2) { return j1 * j2; }, 5}},
+const std::map<char32_t, size_t> c_jianzi_operators = {
+    {U'(', 0}, {U')', 0}, {U'\'', 0},
+    {U'^', 1}, {U'|', 2}, {U'&', 4}, {U'<', 3}, {U'/', 3}, {U'*', 5},
 };
 }  // namespace
 
@@ -76,12 +59,12 @@ Result<Jianzi> JianziLibrary::ParseImpl(const char* u8_str, ParseState& state) c
         auto v1 = values.top();
         values.pop();
 
-        const auto operation = c_jianzi_operators.find(op);
-        if (operation == c_jianzi_operators.end() || !operation->second.op) {
+        const auto operation = Jianzi::OperationFromSymbol(op);
+        if (operation == Jianzi::Operation::Leaf) {
             return Result<void>::Failure(
                 {JianziErrorCode::InvalidFormula, "Jianzi formula contains an invalid operator."});
         }
-        auto calculated = operation->second.op(v1, v2);
+        auto calculated = v1.Combine(v2, operation);
         if (!calculated) return Result<void>::Failure(*calculated.GetError());
         values.push(std::move(*calculated.GetValue()));
         return Result<void>::Success();
@@ -184,7 +167,7 @@ Result<Jianzi> JianziLibrary::ParseImpl(const char* u8_str, ParseState& state) c
                 while (!operators.empty() && operators.top() != U'(') {
                     const auto previous = c_jianzi_operators.find(operators.top());
                     if (previous == c_jianzi_operators.end() ||
-                        previous->second.priority < current->second.priority) break;
+                        previous->second < current->second) break;
                     const char32_t op = operators.top();
                     operators.pop();
                     auto calculated = Calc(op);

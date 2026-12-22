@@ -37,7 +37,11 @@ JianziNote 项目内部默认使用左上角为 (0,0)、右下角为 (1,1) 的�
 
 - `JianziLibrary.cpp` 加载 CBOR，校验并构建字库上下文；`Jianzi.cpp` 负责减字的值语义、组合与渲染入口。
 - `JianziFormulaParser.cpp` 负责显式公式，`JianziNaturalParser.cpp` 负责自然输入分词和组合规则；引号与别名展开共用单次解析状态。
-- `JianziLayout.cpp` 编排布局阶段；`JianziLayoutTopology.cpp` 确定拓扑与退让约束，`JianziLayoutGeometry.cpp` 分配空间并放置组件，`JianziLayoutAspect.cpp` 试算比例与外围留白。拓扑、约束、求解变量和试算结果分别保存，原始减字结构仍不变。
+- `JianziLayout.cpp` 编排布局阶段；`JianziLayoutTopology.cpp` 确定拓扑与退让约束，`JianziLayoutGeometry.cpp` 分配空间并放置组件，`JianziLayoutAspect.cpp` 试算比例与外围留白。拓扑、约束、求解变量和试算结果分别保存，字库持有不可变字形，表达式叶节点只借用字形；复制减字仍深复制表达式树，不再复制原始轮廓和骨架。
+
+布局试算保存分配框、坐标变换和可绘制状态，求解完成后才输出变换后的骨架和固定轮廓。范围框仍是几何区域，`Transform` 单独表示缩放和平移；最终恢复输出坐标时仍先减平移、再除比例。
+
+需要同时拿到段数、边界标记、布局提示和路径时，可以调用 `Jianzi::GetLayout()` 一次，然后读取快照或调用 `LayoutResult::RenderPath()`。快照里骨架和固定轮廓使用设计坐标，渲染结果使用最终输出坐标；用于渲染的字库必须比快照活得更久。原来的便捷接口仍可使用。
 
 ### 组合布局
 

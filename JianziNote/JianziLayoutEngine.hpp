@@ -6,7 +6,8 @@
 #include <optional>
 #include <utility>
 
-#include "Jianzi.hpp"
+#include "JianziGlyph.hpp"
+#include "Transform.hpp"
 #include "StrokeDescRenderer.hpp"
 
 namespace qin {
@@ -29,7 +30,7 @@ struct Jianzi::LayoutEngine::Evaluation {
     };
     struct Item {
         const Node* source = nullptr;
-        char op = 0;
+        Operation op = Operation::Leaf;
         Item *first = nullptr, *second = nullptr;
         Bounds original;
         BorderFlags flags;
@@ -56,7 +57,10 @@ struct Jianzi::LayoutEngine::Evaluation {
             bool source_ink_checked = false;
         } ink;
         struct Placement {
-            BoundingBox allocation, transform;
+            BoundingBox allocation;
+            Transform transform, draw_transform;
+            bool drawable = false;
+            std::optional<float> center_shift;
             bool fitted = false;
             Padding padding;
             std::vector<float> ratios;
@@ -102,9 +106,9 @@ struct Jianzi::LayoutEngine::Evaluation {
     // Aspect comparisons use a separate tolerance from geometry.
     static double AspectTolerance() { return 1e-6; }
     static float Area(const BoundingBox& box) { return std::max(0.0f, box.w) * std::max(0.0f, box.h); }
-    static bool Horizontal(char op) { return op == '&' || op == '|' || op == '<'; }
+    static bool Horizontal(Operation op) { return op == Operation::Horizontal || op == Operation::HorizontalGap || op == Operation::Side; }
 
-    void Warn(std::string message);
+    void Warn(LayoutDiagnosticCode code, std::string message);
     BoundingBox ScopeFrame() const;
     void AssignAspectOwners(Item& item, Item* owner = nullptr);
     static bool Flag(const BorderFlags& f, int side);
@@ -136,6 +140,7 @@ struct Jianzi::LayoutEngine::Evaluation {
     std::optional<BoundingBox> FittedRange(const Item& item) const;
     void ShiftPlacedTree(Item& item, float dx);
     void Place(Item& item);
+    void Emit(const Item& item, std::vector<float>& center_shifts);
     void Solve();
     void EvaluatePhase();
     const Bounds* InkBounds(Item& leaf, bool original = false);

@@ -5,6 +5,7 @@
 
 #include "JianziContext.hpp"
 #include "StrokeDescRenderer.hpp"
+#include "Transform.hpp"
 #include "Utf8.hpp"
 #include <algorithm>
 #include <cmath>
@@ -30,15 +31,8 @@ Jianzi::Jianzi(const JianziContext& context, const char* name) : m_context(conte
     m_border_flags = glyph.border_flags;
     m_v_segments = glyph.vertical_segments;
     m_node = std::make_unique<Node>();
-    m_node->strokes = glyph.strokes;
     m_node->name = m_name;
-    m_node->range = glyph.range;
-    m_node->has_range = glyph.has_range;
-    m_node->fixed_outline = glyph.fixed_outline;
-    m_node->outline = glyph.outline;
-    m_node->flags = glyph.border_flags;
-    m_node->segments = std::max(0, glyph.vertical_segments);
-    if (glyph.capsule) m_node->capsule = std::make_unique<Capsule>(*glyph.capsule);
+    m_node->glyph = &glyph;
     m_status = JianziStatus::Renderable;
 }
 
@@ -73,9 +67,9 @@ bool Jianzi::HasSameContext(const Jianzi& other) const noexcept {
     return std::addressof(m_context) == std::addressof(other.m_context);
 }
 
-Jianzi Jianzi::MakeMissingCombination(const Jianzi& other, char operation) const {
+Jianzi Jianzi::MakeMissingCombination(const Jianzi& other, Operation operation) const {
     Jianzi result(m_context);
-    result.m_name = "(" + m_name + operation + other.m_name + ")";
+    result.m_name = "(" + m_name + SymbolFromOperation(operation) + other.m_name + ")";
     result.m_status = JianziStatus::Missing;
     const auto append = [&result](const Jianzi& value) {
         const auto add = [&result](const std::string& name) {
@@ -118,7 +112,32 @@ void Jianzi::MoveData(Jianzi&& other) {
     other.m_status = JianziStatus::Empty;
 }
 
-Result<Jianzi> Jianzi::Combine(const Jianzi& other, char operation) const {
+Jianzi::Operation Jianzi::OperationFromSymbol(char32_t symbol) {
+    switch (symbol) {
+        case U'&': return Operation::Horizontal;
+        case U'|': return Operation::HorizontalGap;
+        case U'<': return Operation::Side;
+        case U'/': return Operation::Vertical;
+        case U'^': return Operation::VerticalHalf;
+        case U'*': return Operation::Capsule;
+        default: return Operation::Leaf;
+    }
+}
+
+char Jianzi::SymbolFromOperation(Operation operation) {
+    switch (operation) {
+        case Operation::Horizontal: return '&';
+        case Operation::HorizontalGap: return '|';
+        case Operation::Side: return '<';
+        case Operation::Vertical: return '/';
+        case Operation::VerticalHalf: return '^';
+        case Operation::Capsule: return '*';
+        case Operation::Leaf: return '\0';
+    }
+    return '\0';
+}
+
+Result<Jianzi> Jianzi::Combine(const Jianzi& other, Operation operation) const {
     if (!HasSameContext(other)) return Result<Jianzi>::Failure(
         {JianziErrorCode::ContextMismatch, "Cannot combine Jianzi objects from different libraries."});
     if (m_status == JianziStatus::Empty || other.m_status == JianziStatus::Empty)
@@ -126,7 +145,7 @@ Result<Jianzi> Jianzi::Combine(const Jianzi& other, char operation) const {
     if (m_status != JianziStatus::Renderable || other.m_status != JianziStatus::Renderable)
         return Result<Jianzi>::Success(MakeMissingCombination(other, operation));
     Jianzi result(m_context);
-    result.m_name = "(" + m_name + operation + other.m_name + ")";
+    result.m_name = "(" + m_name + SymbolFromOperation(operation) + other.m_name + ")";
     result.m_status = JianziStatus::Renderable;
     result.m_node = std::make_unique<Node>();
     result.m_node->operation = operation;
@@ -134,7 +153,9 @@ Result<Jianzi> Jianzi::Combine(const Jianzi& other, char operation) const {
     result.m_node->first = std::make_unique<Node>(*m_node);
     result.m_node->second = std::make_unique<Node>(*other.m_node);
     const auto fixed_root = [](const Node& node) {
-        return node.fixed_outline || (node.operation == '*' && node.first && node.first->fixed_outline);
+        return (node.glyph && node.glyph->fixed_outline) ||
+               (node.operation == Operation::Capsule && node.first && node.first->glyph &&
+                node.first->glyph->fixed_outline);
     };
     if (fixed_root(*m_node) || fixed_root(*other.m_node)) {
         const auto checked = LayoutEngine::Run(*result.m_node, m_context.m_layout, false);
@@ -143,29 +164,51 @@ Result<Jianzi> Jianzi::Combine(const Jianzi& other, char operation) const {
     return Result<Jianzi>::Success(std::move(result));
 }
 
-Result<Jianzi> Jianzi::operator&(const Jianzi& right) const { return Combine(right, '&'); }
-Result<Jianzi> Jianzi::operator|(const Jianzi& right) const { return Combine(right, '|'); }
-Result<Jianzi> Jianzi::operator<(const Jianzi& right) const { return Combine(right, '<'); }
-Result<Jianzi> Jianzi::operator/(const Jianzi& below) const { return Combine(below, '/'); }
-Result<Jianzi> Jianzi::operator^(const Jianzi& below) const { return Combine(below, '^'); }
-Result<Jianzi> Jianzi::operator*(const Jianzi& content) const { return Combine(content, '*'); }
+Result<Jianzi> Jianzi::operator&(const Jianzi& right) const { return Combine(right, Operation::Horizontal); }
+Result<Jianzi> Jianzi::operator|(const Jianzi& right) const { return Combine(right, Operation::HorizontalGap); }
+Result<Jianzi> Jianzi::operator<(const Jianzi& right) const { return Combine(right, Operation::Side); }
+Result<Jianzi> Jianzi::operator/(const Jianzi& below) const { return Combine(below, Operation::Vertical); }
+Result<Jianzi> Jianzi::operator^(const Jianzi& below) const { return Combine(below, Operation::VerticalHalf); }
+Result<Jianzi> Jianzi::operator*(const Jianzi& content) const { return Combine(content, Operation::Capsule); }
 
-Result<std::vector<PathData>> qin::Jianzi::RenderPath() const {
-    if (!m_node) return Result<std::vector<PathData>>::Success({});
-    auto layout = LayoutEngine::Run(*m_node, m_context.m_layout, true, m_context.m_renderer.get());
+Result<Jianzi::LayoutResult> Jianzi::GetLayout() const {
+    LayoutResult result(m_context);
+    if (m_node) {
+        auto layout = LayoutEngine::Run(*m_node, m_context.m_layout, true, m_context.m_renderer.get());
+        if (!layout) return Result<LayoutResult>::Failure(*layout.GetError());
+        auto& output = *layout.GetValue();
+        result.m_segments = output.segments;
+        result.m_flags = output.flags;
+        result.m_diagnostics = std::move(output.diagnostics);
+        result.m_strokes = std::move(output.strokes);
+        result.m_outline = std::move(output.outline);
+    } else {
+        result.m_segments = m_v_segments;
+        result.m_flags = m_border_flags;
+    }
+    return Result<LayoutResult>::Success(std::move(result));
+}
+
+Result<std::vector<PathData>> Jianzi::RenderPath() const {
+    const auto layout = GetLayout();
     if (!layout) return Result<std::vector<PathData>>::Failure(*layout.GetError());
-    auto paths = m_context.m_renderer->Render(layout.GetValue()->strokes);
+    return layout.GetValue()->RenderPath();
+}
+
+Result<std::vector<PathData>> Jianzi::LayoutResult::RenderPath() const {
+    auto paths = m_context->m_renderer->Render(m_strokes);
     if (!paths) return Result<std::vector<PathData>>::Failure(*paths.GetError());
-    paths.GetValue()->insert(paths.GetValue()->begin(), layout.GetValue()->outline.begin(), layout.GetValue()->outline.end());
+    paths.GetValue()->insert(paths.GetValue()->begin(), m_outline.begin(), m_outline.end());
+    const auto& config = m_context->m_layout;
+    const Transform normalization{config.normalization_tx, config.normalization_ty,
+                                  config.normalization_scale, config.normalization_scale};
     for (auto& command : *paths.GetValue()) {
         for (auto& point : command.pts) {
-            point.x = (point.x - m_context.m_layout.normalization_tx) /
-                      m_context.m_layout.normalization_scale;
-            point.y = (point.y - m_context.m_layout.normalization_ty) /
-                      m_context.m_layout.normalization_scale;
-            if (!std::isfinite(point.x) || !std::isfinite(point.y))
+            const auto output_point = normalization.ApplyInverse(point);
+            if (!output_point || !std::isfinite(output_point->x) || !std::isfinite(output_point->y))
                 return Result<std::vector<PathData>>::Failure(
                     {JianziErrorCode::InvalidGeometry, "Output normalization produced invalid coordinates."});
+            point = *output_point;
         }
     }
     return paths;
@@ -175,7 +218,9 @@ Result<std::vector<std::string>> Jianzi::GetLayoutDiagnostics() const {
     if (!m_node) return Result<std::vector<std::string>>::Success({});
     auto layout = LayoutEngine::Run(*m_node, m_context.m_layout, true, m_context.m_renderer.get());
     if (!layout) return Result<std::vector<std::string>>::Failure(*layout.GetError());
-    return Result<std::vector<std::string>>::Success(std::move(layout.GetValue()->diagnostics));
+    std::vector<std::string> messages;
+    for (auto& diagnostic : layout.GetValue()->diagnostics) messages.push_back(std::move(diagnostic.message));
+    return Result<std::vector<std::string>>::Success(std::move(messages));
 }
 
 const char* Jianzi::GetName() const { return m_name.c_str(); }
@@ -201,10 +246,7 @@ int Jianzi::GetSegments() const {
 }
 
 Jianzi::Node::Node(const Node& other)
-    : operation(other.operation), name(other.name), range(other.range), has_range(other.has_range),
-      fixed_outline(other.fixed_outline), outline(other.outline), flags(other.flags),
-      segments(other.segments), strokes(other.strokes) {
-    if (other.capsule) capsule = std::make_unique<Capsule>(*other.capsule);
+    : operation(other.operation), name(other.name), glyph(other.glyph) {
     if (other.first) first = std::make_unique<Node>(*other.first);
     if (other.second) second = std::make_unique<Node>(*other.second);
 }

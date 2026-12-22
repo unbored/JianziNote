@@ -184,7 +184,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
         if (!decoded_name || decoded_name.GetValue()->empty()) {
             return LibraryError<std::unique_ptr<JianziContext>>("Glyph name is not valid UTF-8.");
         }
-        Jianzi::LibraryData::Glyph glyph;
+        Jianzi::Glyph glyph;
         if (!OptionalString(source.value(), "type", glyph.type)) {
             return LibraryError<std::unique_ptr<JianziContext>>("Glyph type must be a string: " + source.key());
         }

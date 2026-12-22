@@ -7,7 +7,7 @@ auto Jianzi::LayoutEngine::Evaluation::Run(const Node& source) -> Result<LayoutO
         {JianziErrorCode::InvalidFormula, "A fixed-outline glyph requires nonempty contours and may only be the final root host. Use an ordinary glyph for composition."});
     root = Build(source);
     if (!error.empty()) return Result<LayoutOutput>::Failure({JianziErrorCode::InvalidGeometry, error});
-    aspect_scope = root->op == '*' && root->first->source->fixed_outline ? root->second : root;
+    aspect_scope = root->op == Operation::Capsule && root->first->source->glyph->fixed_outline ? root->second : root;
     AssignAspectOwners(*aspect_scope);
     for (int side = 0; side < 4; ++side)
         for (auto* leaf : root->topology.faces[side]) leaf->constraints.outer[side] = 1;
@@ -32,27 +32,31 @@ auto Jianzi::LayoutEngine::Evaluation::Run(const Node& source) -> Result<LayoutO
                 output.flags.bottom_mode = BottomAvoidance::Segment;
     }
     if (render) {
-        if (root->op) {
+        if (root->op != Operation::Leaf) {
             // Distance-free reference layout defines widths exactly once.
             SolveAspectPhase();
             for (auto& item : items) item->placement.reference_weight = item->placement.weight;
             reference_phase = false;
             SolveAspectPhase();
         } else {
-            output.strokes = source.strokes;
-            output.outline = source.outline;
+            output.strokes = source.glyph->strokes;
+            output.outline = source.glyph->outline;
         }
     }
-    if (render && subtree_aspect && root->op && HasDegenerateGeometry()) {
+    if (render && subtree_aspect && root->op != Operation::Leaf && HasDegenerateGeometry()) {
         Evaluation fallback{config, render, renderer};
         fallback.subtree_aspect = false;
         auto safe = fallback.Run(source);
         if (safe) {
             safe.GetValue()->aspect_fallback = true;
-            safe.GetValue()->diagnostics.push_back(
-                "Subtree layout has insufficient retreat space; local aspect protection was restored to preserve drawable strokes. Adjust the composition or retreat parameters.");
+            safe.GetValue()->diagnostics.push_back({LayoutDiagnosticCode::AspectFallback,
+                "Subtree layout has insufficient retreat space; local aspect protection was restored to preserve drawable strokes. Adjust the composition or retreat parameters."});
         }
         return safe;
+    }
+    if (render && root->op != Operation::Leaf) {
+        std::vector<float> center_shifts;
+        Emit(*root, center_shifts);
     }
     for (const auto& stroke : output.strokes) {
         if (!std::isfinite(stroke.width))
