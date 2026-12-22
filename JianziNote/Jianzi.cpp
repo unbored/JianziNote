@@ -1058,7 +1058,7 @@ Result<Jianzi> Jianzi::operator*(const Jianzi& content) const { return Combine(c
 
 Result<std::vector<PathData>> qin::Jianzi::RenderPath() const {
     if (!m_node) return Result<std::vector<PathData>>::Success({});
-    auto layout = LayoutEngine::Run(*m_node, m_context.m_layout);
+    auto layout = LayoutEngine::Run(*m_node, m_context.m_layout, true, m_context.m_renderer.get());
     if (!layout) return Result<std::vector<PathData>>::Failure(*layout.GetError());
     auto paths = m_context.m_renderer->Render(layout.GetValue()->strokes);
     if (!paths) return Result<std::vector<PathData>>::Failure(*paths.GetError());
@@ -1076,7 +1076,7 @@ Result<std::vector<PathData>> qin::Jianzi::RenderPath() const {
 
 Result<std::vector<std::string>> Jianzi::GetLayoutDiagnostics() const {
     if (!m_node) return Result<std::vector<std::string>>::Success({});
-    auto layout = LayoutEngine::Run(*m_node, m_context.m_layout);
+    auto layout = LayoutEngine::Run(*m_node, m_context.m_layout, true, m_context.m_renderer.get());
     if (!layout) return Result<std::vector<std::string>>::Failure(*layout.GetError());
     return Result<std::vector<std::string>>::Success(std::move(layout.GetValue()->diagnostics));
 }

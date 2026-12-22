@@ -140,7 +140,8 @@ class Jianzi {
     bool aspect_fallback = false;
   };
   struct LayoutEngine {
-    static Result<LayoutOutput> Run(const Node &root, const Layout &layout, bool render = true);
+    static Result<LayoutOutput> Run(const Node &root, const Layout &layout, bool render = true,
+                                    const StrokeDescRenderer *renderer = nullptr);
   };
 
   // std::vector<Stroke> m_strokes; // 减字所包含的所有端点

@@ -6,10 +6,12 @@
 #include <utility>
 
 #include "Jianzi.hpp"
+#include "StrokeDescRenderer.hpp"
 
 namespace qin {
 
-Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const Layout& config, bool render) {
+Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const Layout& config, bool render,
+                                                    const StrokeDescRenderer* renderer) {
     // All state belongs to this evaluation. Original nodes and the library remain immutable.
     struct Engine {
         enum Side { T, B, L, R };
@@ -37,6 +39,9 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
             Sides reserved{}, coefficients{}, outer{}, margins{};
             Sides inherited_outer{}, exterior_credit{};
             Sides segment_space{}, zero_padding{};
+            Sides exterior_release{};
+            std::optional<Bounds> source_ink, placed_ink;
+            bool source_ink_checked = false;
             bool active_x = false, active_y = false, center_x = false, center_group = false, stacked_body = false;
             std::optional<float> center_margin;
             int base = 0, effective = 0, base_tree = -1, extra = 0, above = 0;
@@ -66,6 +71,7 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
         };
         const Layout& config;
         bool render;
+        const StrokeDescRenderer* renderer;
         std::vector<std::unique_ptr<Item>> items;
         std::vector<Relation> relations;
         LayoutOutput output;
@@ -121,14 +127,14 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
         }
         static Bounds Envelope(const std::vector<Stroke>& strokes, const Capsule* cap,
                                const std::vector<PathData>* outline = nullptr) {
-            float x1 = std::numeric_limits<float>::max(), y1 = x1;
-            float x2 = -x1, y2 = -x1;
+            double x1 = std::numeric_limits<double>::max(), y1 = x1;
+            double x2 = -x1, y2 = -x1;
             bool found = false;
-            const auto add = [&](Point2f p) {
-                x1 = std::min(x1, p.x);
-                x2 = std::max(x2, p.x);
-                y1 = std::min(y1, p.y);
-                y2 = std::max(y2, p.y);
+            const auto add = [&](auto p) {
+                x1 = std::min(x1, double(p.x));
+                x2 = std::max(x2, double(p.x));
+                y1 = std::min(y1, double(p.y));
+                y2 = std::max(y2, double(p.y));
                 found = true;
             };
             for (const auto& stroke : strokes)
@@ -140,29 +146,29 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                     const auto end = command.pts.back();
                     if (command.key == PathKey::MoveTo) { first = start = end; add(end); continue; }
                     add(start); add(end);
-                    const auto point = [&](float t) {
-                        const float u = 1 - t;
+                    const auto point = [&](double t) {
+                        const double u = 1 - t;
                         if (command.key == PathKey::QuadTo) {
                             const auto c = command.pts[0];
-                            return Point2f{u*u*start.x+2*u*t*c.x+t*t*end.x, u*u*start.y+2*u*t*c.y+t*t*end.y};
+                            return Point2<double>{u*u*start.x+2*u*t*c.x+t*t*end.x, u*u*start.y+2*u*t*c.y+t*t*end.y};
                         }
                         const auto c = command.pts[0], d = command.pts[1];
-                        return Point2f{u*u*u*start.x+3*u*u*t*c.x+3*u*t*t*d.x+t*t*t*end.x,
+                        return Point2<double>{u*u*u*start.x+3*u*u*t*c.x+3*u*t*t*d.x+t*t*t*end.x,
                                        u*u*u*start.y+3*u*u*t*c.y+3*u*t*t*d.y+t*t*t*end.y};
                     };
                     if (command.key == PathKey::QuadTo || command.key == PathKey::CubicTo)
                         for (int axis = 0; axis < 2; ++axis) {
-                            const float p = axis ? start.y : start.x, q = axis ? end.y : end.x,
+                            const double p = axis ? start.y : start.x, q = axis ? end.y : end.x,
                                         c = axis ? command.pts[0].y : command.pts[0].x;
-                            const auto root = [&](float t) { if (t > 0 && t < 1) add(point(t)); };
+                            const auto root = [&](double t) { if (t > 0 && t < 1) add(point(t)); };
                             if (command.key == PathKey::QuadTo) {
-                                const float d = p - 2*c + q;
-                                if (std::abs(d) > Epsilon()) root((p-c)/d);
+                                const double d = p - 2*c + q;
+                                if (std::abs(d) > 1e-12) root((p-c)/d);
                             } else {
-                                const float d = axis ? command.pts[1].y : command.pts[1].x,
+                                const double d = axis ? command.pts[1].y : command.pts[1].x,
                                             a = -p+3*c-3*d+q, b = 2*(p-2*c+d), v = c-p;
-                                if (std::abs(a) < Epsilon()) { if (std::abs(b) > Epsilon()) root(-v/b); }
-                                else { const float disc = b*b-4*a*v; if (disc >= 0) {
+                                if (std::abs(a) < 1e-12) { if (std::abs(b) > 1e-12) root(-v/b); }
+                                else { const double disc = b*b-4*a*v; if (disc >= 0) {
                                     root((-b+std::sqrt(disc))/(2*a)); root((-b-std::sqrt(disc))/(2*a));
                                 }}
                             }
@@ -174,7 +180,7 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                 add(cap->tl);
                 add(cap->br);
             }
-            return found ? Bounds{{x1, y1, x2 - x1, y2 - y1}, false} : Bounds{};
+            return found ? Bounds{{float(x1), float(y1), float(x2 - x1), float(y2 - y1)}, false} : Bounds{};
         }
         float Weight(float ratio) const {
             return config.weight_area * std::sqrt(std::max(0.0f, ratio)) + config.weight_base;
@@ -392,8 +398,8 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                 const float body_ratio = leaf->stacked_body && leaf->active_y && leaf->original.box.h > Epsilon()
                                            ? leaf->original.box.h / frame_height : 1;
                 leaf->padding = {
-                    leaf->outer[T] ? std::max(0.0f, m[T] - leaf->exterior_credit[T]) : 0,
-                    leaf->outer[B] ? std::max(0.0f, m[B] - leaf->exterior_credit[B]) : 0,
+                    leaf->outer[T] ? std::max(0.0f, m[T] - leaf->exterior_credit[T]) - leaf->exterior_release[T] : 0,
+                    leaf->outer[B] ? std::max(0.0f, m[B] - leaf->exterior_credit[B]) - leaf->exterior_release[B] : 0,
                     std::max(0.0f, leaf->coefficients[T] * DistanceWidth() * leaf->reference_weight),
                     std::max(0.0f, leaf->coefficients[B] * DistanceWidth() * leaf->reference_weight), body_ratio};
             }
@@ -794,7 +800,7 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
             auto target_margin = margin;
             if (leaf.center_x && leaf.center_margin && !preserve)
                 target_margin[L] = target_margin[R] = *leaf.center_margin;
-            const auto remaining = [&](int side) { return std::max(0.0f, target_margin[side] - leaf.exterior_credit[side]); };
+            const auto remaining = [&](int side) { return std::max(0.0f, target_margin[side] - leaf.exterior_credit[side]) - leaf.exterior_release[side]; };
             auto normalization_frame = range;
             if (nx) {
                 const float left = leaf.outer[L] && !leaf.inherited_outer[L] ? 0 : margin[L],
@@ -836,13 +842,13 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                        : preserve                ? original.y
                        : planned                 ? ct
                        : leaf.inherited_outer[T] ? ct + remaining(T)
-                       : leaf.outer[T]           ? std::max(ct, margin[T])
+                       : leaf.outer[T]           ? std::max(ct, margin[T] - leaf.exterior_release[T])
                                                  : ct,
                   y2 = zero && !preserve      ? cb
                        : preserve                ? original.y + original.h
                        : planned                 ? cb
                        : leaf.inherited_outer[B] ? cb - remaining(B)
-                       : leaf.outer[B]           ? std::min(cb, 1 - margin[B])
+                       : leaf.outer[B]           ? std::min(cb, 1 - margin[B] + leaf.exterior_release[B])
                                                  : cb;
             const float aw = std::max(0.0f, x2 - x1), ah = std::max(0.0f, y2 - y1);
             float sx = preserve ? 1 : box.w / normalization_frame.w, sy = preserve ? 1
@@ -1110,7 +1116,7 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
             output.outline.clear();
             output.diagnostics.clear();
             output.aspect_unresolved = false;
-            for (auto& item : items) item->fitted = false;
+            for (auto& item : items) { item->fitted = false; item->placed_ink.reset(); }
             Distribute(*root, subtree_aspect && aspect_scope == root ? ScopeFrame() : BoundingBox{});
             Place(*root);
         }
@@ -1136,12 +1142,118 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                 Solve();
             }
         }
+        const Bounds* InkBounds(Item& leaf, bool original = false) {
+            if (!renderer || leaf.source->fixed_outline) return nullptr;
+            auto& cached = original ? leaf.source_ink : leaf.placed_ink;
+            if (cached || (original && leaf.source_ink_checked)) return cached ? &*cached : nullptr;
+            if (original) leaf.source_ink_checked = true;
+            auto strokes = original || !leaf.capsule_adjusted ? leaf.source->strokes : leaf.adjusted;
+            for (auto& stroke : strokes) {
+                if (!renderer->Contains(stroke.desc)) return nullptr;
+                if (!original) {
+                    stroke.width *= leaf.weight;
+                    for (auto& vertex : stroke.vertice) vertex.pt = leaf.transform * vertex.pt;
+                }
+            }
+            auto paths = renderer->Render(strokes);
+            if (!paths) return nullptr; // An unusable trial cannot contribute whitespace.
+            const auto bounds = Envelope({}, nullptr, paths.GetValue());
+            if (!bounds.empty) cached = bounds;
+            return cached ? &*cached : nullptr;
+        }
+        double FlatNeed() const {
+            double needed = 1;
+            for (const auto& entry : items) {
+                const auto& leaf = *entry;
+                if (leaf.op || !leaf.fitted || leaf.source->fixed_outline || !leaf.base) continue;
+                const auto& original = leaf.original.box;
+                const double sx = original.w > Epsilon() ? leaf.fitted_bounds.w / original.w : leaf.transform.w,
+                             sy = original.h > Epsilon() ? leaf.fitted_bounds.h / original.h : leaf.transform.h;
+                if (sy > Epsilon()) needed = std::max(needed, sx / sy / config.aspect_limit);
+            }
+            return needed;
+        }
+        bool ConsumeExteriorWhitespace() {
+            if (!renderer || config.normalization_scale <= 0) return false;
+            const float top = config.normalization_ty, bottom = top + config.normalization_scale;
+            const auto contained = [&](const Bounds* bounds) {
+                if (!bounds) return false;
+                const auto& b = bounds->box;
+                return std::isfinite(b.y) && std::isfinite(b.h) && b.y >= top - 1e-6f && b.y + b.h <= bottom + 1e-6f;
+            };
+            std::vector<Item*> guards, eligible;
+            for (const auto& entry : items) {
+                auto& leaf = *entry;
+                if (leaf.op || !leaf.fitted || leaf.source->fixed_outline || !contained(InkBounds(leaf))) continue;
+                guards.push_back(&leaf);
+                if (leaf.base > 0 && contained(InkBounds(leaf, true))) eligible.push_back(&leaf);
+            }
+            const auto safe = [&]() {
+                for (auto* leaf : guards) if (!contained(InkBounds(*leaf))) return false;
+                for (const auto& entry : items) {
+                    const auto& leaf = *entry;
+                    if (leaf.op || !leaf.fitted || leaf.source->fixed_outline) continue;
+                    if (leaf.fitted_bounds.w <= Epsilon() || (leaf.base > 0 && leaf.fitted_bounds.h <= Epsilon())) return false;
+                }
+                return true;
+            };
+            struct Direction { Item* leaf; int side; float gap, before; };
+            bool changed = false;
+            for (int round = 0; round < 4; ++round) {
+                const double before_need = FlatNeed();
+                if (before_need <= 1 + AspectTolerance()) break;
+                std::vector<Direction> directions;
+                for (auto* leaf : eligible) {
+                    const auto* ink = InkBounds(*leaf);
+                    if (!ink) continue;
+                    for (int side : {T, B}) {
+                        if (!leaf->outer[side] || leaf->inherited_outer[side]) continue;
+                        const float gap = side == T ? ink->box.y - top : bottom - ink->box.y - ink->box.h;
+                        if (gap > 1e-6f) directions.push_back({leaf, side, gap, leaf->exterior_release[side]});
+                    }
+                }
+                if (directions.empty()) break;
+                const auto test = [&](double factor) {
+                    for (const auto& d : directions) d.leaf->exterior_release[d.side] = static_cast<float>(d.before + d.gap * factor);
+                    EvaluatePhase();
+                    return safe();
+                };
+                double low = 0, high = 2;
+                if (test(high)) {
+                    low = high;
+                    while (high < 16 && FlatNeed() > 1 + AspectTolerance()) {
+                        high *= 2;
+                        if (!test(high)) break;
+                        low = high;
+                    }
+                }
+                if (low != high) for (int i = 0; i < 20; ++i) {
+                    const double middle = (low + high) / 2;
+                    if (test(middle)) low = middle; else high = middle;
+                }
+                test(low);
+                const double after_need = FlatNeed();
+                if (low < 1e-6 || after_need >= before_need - 1e-6) { test(0); break; }
+                if (after_need <= 1 + AspectTolerance() * .25) {
+                    double left = 0, right = low;
+                    for (int i = 0; i < 20; ++i) {
+                        const double middle = (left + right) / 2;
+                        if (test(middle) && FlatNeed() <= 1 + AspectTolerance() * .25) right = middle; else left = middle;
+                    }
+                    low = right;
+                    test(low);
+                }
+                changed = true;
+            }
+            return changed;
+        }
         void SolveAspectPhase() {
             if (!subtree_aspect) { EvaluatePhase(); return; }
             struct Candidate {
                 double worst = std::numeric_limits<double>::infinity();
                 float width = 1, height = 1;
                 std::vector<float> caps;
+                std::vector<Sides> releases;
             };
             std::optional<Candidate> best;
             bool converged = false;
@@ -1168,9 +1280,13 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                         else found->second = std::min(found->second, ratio * config.aspect_limit);
                     }
                 }
+                if (width < 1 && ConsumeExteriorWhitespace()) { best.reset(); continue; }
                 if (!best || worst < best->worst) {
-                    Candidate candidate{worst, scope_width, scope_height, {}};
-                    for (const auto& item : items) candidate.caps.push_back(item->aspect_height);
+                    Candidate candidate{worst, scope_width, scope_height, {}, {}};
+                    for (const auto& item : items) {
+                        candidate.caps.push_back(item->aspect_height);
+                        candidate.releases.push_back(item->exterior_release);
+                    }
                     best = std::move(candidate);
                 }
                 if (width == 1 && heights.empty() && std::isfinite(worst)) { converged = true; break; }
@@ -1205,7 +1321,10 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
             if (!converged && best) {
                 scope_width = best->width;
                 scope_height = best->height;
-                for (size_t i = 0; i < items.size(); ++i) items[i]->aspect_height = best->caps[i];
+                for (size_t i = 0; i < items.size(); ++i) {
+                    items[i]->aspect_height = best->caps[i];
+                    items[i]->exterior_release = best->releases[i];
+                }
                 EvaluatePhase();
             }
             // A tiny final residual can straddle the float/double stopping
@@ -1274,7 +1393,7 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
                 }
             }
             if (render && subtree_aspect && root->op && HasDegenerateGeometry()) {
-                Engine fallback{config, render};
+                Engine fallback{config, render, renderer};
                 fallback.subtree_aspect = false;
                 auto safe = fallback.Run(source);
                 if (safe) {
@@ -1296,7 +1415,7 @@ Result<Jianzi::LayoutOutput> Jianzi::LayoutEngine::Run(const Node& source, const
             return Result<LayoutOutput>::Success(std::move(output));
         }
     };
-    Engine engine{config, render};
+    Engine engine{config, render, renderer};
     return engine.Run(source);
 }
 }  // namespace qin
