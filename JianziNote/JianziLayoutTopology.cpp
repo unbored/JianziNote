@@ -1,4 +1,5 @@
 #include "JianziLayoutEngine.hpp"
+#include "CurveBounds.hpp"
 
 namespace qin {
 
@@ -43,60 +44,18 @@ auto Jianzi::LayoutEngine::Evaluation::Add(std::vector<Item*>& into, const std::
 
 auto Jianzi::LayoutEngine::Evaluation::Envelope(const std::vector<Stroke>& strokes, const Capsule* cap,
                        const std::vector<PathData>* outline) -> Bounds {
-    double x1 = std::numeric_limits<double>::max(), y1 = x1;
-    double x2 = -x1, y2 = -x1;
-    bool found = false;
-    const auto add = [&](auto p) {
-        x1 = std::min(x1, double(p.x));
-        x2 = std::max(x2, double(p.x));
-        y1 = std::min(y1, double(p.y));
-        y2 = std::max(y2, double(p.y));
-        found = true;
-    };
+    CurveBounds bounds;
     for (const auto& stroke : strokes)
-        for (const auto& vertex : stroke.vertice) add(vertex.pt);
-    if (outline) {
-        Point2f start{}, first{};
-        for (const auto& command : *outline) {
-            if (command.key == PathKey::Close) { add(first); start = first; continue; }
-            const auto end = command.pts.back();
-            if (command.key == PathKey::MoveTo) { first = start = end; add(end); continue; }
-            add(start); add(end);
-            const auto point = [&](double t) {
-                const double u = 1 - t;
-                if (command.key == PathKey::QuadTo) {
-                    const auto c = command.pts[0];
-                    return Point2<double>{u*u*start.x+2*u*t*c.x+t*t*end.x, u*u*start.y+2*u*t*c.y+t*t*end.y};
-                }
-                const auto c = command.pts[0], d = command.pts[1];
-                return Point2<double>{u*u*u*start.x+3*u*u*t*c.x+3*u*t*t*d.x+t*t*t*end.x,
-                               u*u*u*start.y+3*u*u*t*c.y+3*u*t*t*d.y+t*t*t*end.y};
-            };
-            if (command.key == PathKey::QuadTo || command.key == PathKey::CubicTo)
-                for (int axis = 0; axis < 2; ++axis) {
-                    const double p = axis ? start.y : start.x, q = axis ? end.y : end.x,
-                                c = axis ? command.pts[0].y : command.pts[0].x;
-                    const auto root = [&](double t) { if (t > 0 && t < 1) add(point(t)); };
-                    if (command.key == PathKey::QuadTo) {
-                        const double d = p - 2*c + q;
-                        if (std::abs(d) > 1e-12) root((p-c)/d);
-                    } else {
-                        const double d = axis ? command.pts[1].y : command.pts[1].x,
-                                    a = -p+3*c-3*d+q, b = 2*(p-2*c+d), v = c-p;
-                        if (std::abs(a) < 1e-12) { if (std::abs(b) > 1e-12) root(-v/b); }
-                        else { const double disc = b*b-4*a*v; if (disc >= 0) {
-                            root((-b+std::sqrt(disc))/(2*a)); root((-b-std::sqrt(disc))/(2*a));
-                        }}
-                    }
-                }
-            start = end;
-        }
-    }
+        for (const auto& vertex : stroke.vertice) bounds.AddPoint(vertex.pt);
+    if (outline)
+        for (const auto& command : *outline)
+            bounds.AddCommand(command.key, command.pts.data(), command.pts.size());
     if (cap) {
-        add(cap->tl);
-        add(cap->br);
+        bounds.AddPoint(cap->tl);
+        bounds.AddPoint(cap->br);
     }
-    return found ? Bounds{{float(x1), float(y1), float(x2 - x1), float(y2 - y1)}, false} : Bounds{};
+    const auto box = bounds.Get();
+    return box ? Bounds{*box, false} : Bounds{};
 }
 
 auto Jianzi::LayoutEngine::Evaluation::Weight(float ratio) const -> float {

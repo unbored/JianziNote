@@ -54,9 +54,9 @@ Result<Jianzi> JianziLibrary::ParseImpl(const char* u8_str, ParseState& state) c
                 {JianziErrorCode::InvalidFormula, "Jianzi operator is missing an operand."});
         }
 
-        auto v2 = values.top();
+        auto v2 = std::move(values.top());
         values.pop();
-        auto v1 = values.top();
+        auto v1 = std::move(values.top());
         values.pop();
 
         const auto operation = Jianzi::OperationFromSymbol(op);
@@ -206,7 +206,7 @@ Result<Jianzi> JianziLibrary::ParseImpl(const char* u8_str, ParseState& state) c
         return Result<Jianzi>::Failure(
             {JianziErrorCode::InvalidFormula, "Jianzi formula is missing an operator."});
     }
-    result = values.top();
+    result = std::move(values.top());
     if (result.m_node) {
         const auto checked = Jianzi::LayoutEngine::Run(*result.m_node, m_context->m_layout, false);
         if (!checked) return Result<Jianzi>::Failure(*checked.GetError());

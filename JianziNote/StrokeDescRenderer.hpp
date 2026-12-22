@@ -1,11 +1,13 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
+#include "BoundingBox.hpp"
 #include "Result.hpp"
 #include "Stroke.hpp"
 #include "VectorPath.hpp"
@@ -21,6 +23,7 @@ class StrokeDescRenderer {
 
   bool Contains(std::string_view name) const;
   Result<std::vector<PathData>> Render(const std::vector<Stroke>& strokes) const;
+  Result<std::optional<BoundingBox>> Measure(const std::vector<Stroke>& strokes) const;
 
  private:
   struct Impl;

@@ -14,7 +14,6 @@ namespace qin {
 struct JianziInfo {
     std::string name;
     std::string type = "Other";
-    size_t codepoint_count = 0;
 };
 
 struct Jianzi::LibraryData {
@@ -28,7 +27,11 @@ struct JianziContext {
     Jianzi::LibraryData m_library;
     std::unique_ptr<StrokeDescRenderer> m_renderer;
     Jianzi::Layout m_layout;
-    std::vector<JianziInfo> m_naturalList;
+    struct NaturalCandidate {
+        JianziInfo info;
+        std::u32string name;
+    };
+    std::unordered_map<char32_t, std::vector<NaturalCandidate>> m_natural_candidates;
 };
 
 }  // namespace qin

@@ -55,6 +55,10 @@ struct Jianzi::LayoutEngine::Evaluation {
         struct Ink {
             std::optional<Bounds> source_ink, placed_ink;
             bool source_ink_checked = false;
+            bool placed_ink_checked = false;
+            std::array<float, 5> previous_key{};
+            std::optional<Bounds> previous_ink;
+            bool previous_ink_checked = false;
         } ink;
         struct Placement {
             BoundingBox allocation;

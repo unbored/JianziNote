@@ -34,16 +34,6 @@ Result<std::string> JianziLibrary::ParseNaturalImpl(const char* u8_str, ParseSta
     // Compare complete segmentations rather than committing to a longest
     // name at each position. Unknown codepoints dominate token count; when
     // both tie, leaving a grace prefix separate preserves the complete action.
-    struct Candidate {
-        const JianziInfo* info;
-        std::u32string text;
-    };
-    std::vector<Candidate> candidates;
-    for (const auto& info : m_context->m_naturalList) {
-        auto decoded = utf8::Decode(info.name);
-        if (!decoded) return Result<std::string>::Failure(*decoded.GetError());
-        candidates.push_back({&info, std::move(*decoded.GetValue())});
-    }
     struct Segmentation {
         size_t unknown = 0;
         size_t tokens = 0;
@@ -75,9 +65,12 @@ Result<std::string> JianziLibrary::ParseNaturalImpl(const char* u8_str, ParseSta
         };
         // Candidates keep the existing longest-name order as a deterministic
         // final tie-breaker. Same-name glyphs already shadow aliases at load.
-        for (const auto& candidate : candidates) {
-            if (input.compare(position, candidate.text.size(), candidate.text) == 0)
-                consider(candidate.info, candidate.text.size());
+        const auto bucket = m_context->m_natural_candidates.find(input[position]);
+        if (bucket != m_context->m_natural_candidates.end()) {
+            for (const auto& candidate : bucket->second) {
+                if (input.compare(position, candidate.name.size(), candidate.name) == 0)
+                    consider(&candidate.info, candidate.name.size());
+            }
         }
         consider(nullptr, 1);
     }
@@ -88,7 +81,7 @@ Result<std::string> JianziLibrary::ParseNaturalImpl(const char* u8_str, ParseSta
         } else {
             auto encoded = utf8::Encode(input.substr(position, 1));
             if (!encoded) return Result<std::string>::Failure(*encoded.GetError());
-            info_list.push_back({std::move(*encoded.GetValue()), "Other", 1});
+            info_list.push_back({std::move(*encoded.GetValue()), "Other"});
         }
     }
 

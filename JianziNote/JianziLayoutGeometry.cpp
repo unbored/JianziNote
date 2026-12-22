@@ -57,10 +57,13 @@ auto Jianzi::LayoutEngine::Evaluation::MakeVerticalPlan(Item& item, const Boundi
     for (int i = 0; i < 48 && RequiredHeight(item, high, item.effective, true) <= box.h; ++i) high *= 2;
     for (int i = 0; i < 48; ++i) {
         const float middle = (low + high) / 2;
-        if (RequiredHeight(item, middle, item.effective, true) <= box.h)
+        if (RequiredHeight(item, middle, item.effective, true) <= box.h) {
+            if (middle == low) break;
             low = middle;
-        else
+        } else {
+            if (middle == high) break;
             high = middle;
+        }
     }
     return VerticalPlan{low, item.effective, std::nullopt};
 }

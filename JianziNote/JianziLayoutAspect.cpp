@@ -1,4 +1,5 @@
 #include "JianziLayoutEngine.hpp"
+#include <cstring>
 
 namespace qin {
 
@@ -9,6 +10,7 @@ auto Jianzi::LayoutEngine::Evaluation::Solve() -> void {
         item->placement.fitted = item->placement.drawable = false;
         item->placement.center_shift.reset();
         item->ink.placed_ink.reset();
+        item->ink.placed_ink_checked = false;
     }
     Distribute(*root, subtree_aspect && aspect_scope == root ? ScopeFrame() : BoundingBox{});
     Place(*root);
@@ -40,20 +42,33 @@ auto Jianzi::LayoutEngine::Evaluation::EvaluatePhase() -> void {
 auto Jianzi::LayoutEngine::Evaluation::InkBounds(Item& leaf, bool original) -> const Bounds* {
     if (!renderer || leaf.source->glyph->fixed_outline) return nullptr;
     auto& cached = original ? leaf.ink.source_ink : leaf.ink.placed_ink;
-    if (cached || (original && leaf.ink.source_ink_checked)) return cached ? &*cached : nullptr;
-    if (original) leaf.ink.source_ink_checked = true;
+    auto& checked = original ? leaf.ink.source_ink_checked : leaf.ink.placed_ink_checked;
+    if (checked) return cached ? &*cached : nullptr;
+    checked = true;
+    const auto& transform = leaf.placement.transform;
+    const std::array<float, 5> key{transform.tx, transform.ty, transform.sx, transform.sy, leaf.placement.weight};
+    const bool reuse = !original && !leaf.placement.capsule_adjusted;
+    if (reuse && leaf.ink.previous_ink_checked &&
+        std::memcmp(key.data(), leaf.ink.previous_key.data(), key.size() * sizeof(float)) == 0) {
+        cached = leaf.ink.previous_ink;
+        return cached ? &*cached : nullptr;
+    }
+    if (reuse) {
+        leaf.ink.previous_ink_checked = true;
+        leaf.ink.previous_key = key;
+        leaf.ink.previous_ink.reset();
+    }
     auto strokes = original || !leaf.placement.capsule_adjusted ? leaf.source->glyph->strokes : leaf.placement.adjusted;
     for (auto& stroke : strokes) {
-        if (!renderer->Contains(stroke.desc)) return nullptr;
         if (!original) {
             stroke.width *= leaf.placement.weight;
             for (auto& vertex : stroke.vertice) vertex.pt = leaf.placement.transform.Apply(vertex.pt);
         }
     }
-    auto paths = renderer->Render(strokes);
-    if (!paths) return nullptr; // An unusable trial cannot contribute whitespace.
-    const auto bounds = Envelope({}, nullptr, paths.GetValue());
-    if (!bounds.empty) cached = bounds;
+    const auto bounds = renderer->Measure(strokes);
+    if (!bounds) return nullptr; // An unusable trial cannot contribute whitespace.
+    if (*bounds.GetValue()) cached = Bounds{**bounds.GetValue(), false};
+    if (reuse) leaf.ink.previous_ink = cached;
     return cached ? &*cached : nullptr;
 }
 
@@ -85,12 +100,20 @@ auto Jianzi::LayoutEngine::Evaluation::ConsumeExteriorWhitespace() -> bool {
         guards.push_back(&leaf);
         if (leaf.base > 0 && contained(InkBounds(leaf, true))) eligible.push_back(&leaf);
     }
+    Item* previous_violation = nullptr;
     const auto safe = [&]() {
-        for (auto* leaf : guards) if (!contained(InkBounds(*leaf))) return false;
         for (const auto& entry : items) {
             const auto& leaf = *entry;
             if (leaf.op != Operation::Leaf || !leaf.placement.fitted || leaf.source->glyph->fixed_outline) continue;
             if (leaf.placement.fitted_bounds.w <= Epsilon() || (leaf.base > 0 && leaf.placement.fitted_bounds.h <= Epsilon())) return false;
+        }
+        if (previous_violation && !contained(InkBounds(*previous_violation))) return false;
+        for (auto* leaf : guards) {
+            if (leaf == previous_violation) continue;
+            if (!contained(InkBounds(*leaf))) {
+                previous_violation = leaf;
+                return false;
+            }
         }
         return true;
     };
@@ -110,9 +133,12 @@ auto Jianzi::LayoutEngine::Evaluation::ConsumeExteriorWhitespace() -> bool {
             }
         }
         if (directions.empty()) break;
-        const auto test = [&](double factor) {
+        const auto evaluate = [&](double factor) {
             for (const auto& d : directions) d.leaf->limits.exterior_release[d.side] = static_cast<float>(d.before + d.gap * factor);
             EvaluatePhase();
+        };
+        const auto test = [&](double factor) {
+            evaluate(factor);
             return safe();
         };
         double low = 0, high = 2;
@@ -135,7 +161,8 @@ auto Jianzi::LayoutEngine::Evaluation::ConsumeExteriorWhitespace() -> bool {
             double left = 0, right = low;
             for (int i = 0; i < 20; ++i) {
                 const double middle = (left + right) / 2;
-                if (test(middle) && FlatNeed() <= 1 + AspectTolerance() * .25) right = middle; else left = middle;
+                evaluate(middle);
+                if (FlatNeed() <= 1 + AspectTolerance() * .25 && safe()) right = middle; else left = middle;
             }
             low = right;
             test(low);

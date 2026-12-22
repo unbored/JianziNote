@@ -1,8 +1,12 @@
 #include "StrokeDescRenderer.hpp"
+#include "CurveBounds.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cassert>
+#include <initializer_list>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -42,9 +46,33 @@ struct Geometry {
   double width = 0;
 };
 
+struct CommandPoints {
+  std::array<Vec, 3> slots{};
+  std::size_t count = 0;
+
+  CommandPoints() = default;
+  CommandPoints(std::initializer_list<Vec> values) {
+    for (const auto value : values) push_back(value);
+  }
+  void push_back(Vec point) {
+    assert(count < slots.size());
+    slots[count++] = point;
+  }
+  bool empty() const { return count == 0; }
+  std::size_t size() const { return count; }
+  Vec& operator[](std::size_t index) { return slots[index]; }
+  const Vec& operator[](std::size_t index) const { return slots[index]; }
+  const Vec& back() const { return slots[count - 1]; }
+  const Vec& front() const { return slots[0]; }
+  Vec* begin() { return slots.data(); }
+  const Vec* begin() const { return slots.data(); }
+  Vec* end() { return slots.data() + count; }
+  const Vec* end() const { return slots.data() + count; }
+};
+
 struct Command {
   PathKey key = PathKey::Close;
-  std::vector<Vec> points;
+  CommandPoints points;
 };
 
 using Contour = std::vector<Command>;
@@ -622,34 +650,35 @@ void EnforceContinuity(Outline& outline, const CompiledDescription& desc) {
   }
 }
 
-Result<std::vector<PathData>> RenderOne(const CompiledDescription& desc, const Stroke& stroke) {
+template <typename Sink>
+Result<void> RenderOne(const CompiledDescription& desc, const Stroke& stroke, Sink&& sink) {
   const auto geometry = MakeGeometry(stroke);
-  if (!geometry) return Result<std::vector<PathData>>::Failure(*geometry.GetError());
+  if (!geometry) return Result<void>::Failure(*geometry.GetError());
   const auto predicted = PredictVector(desc, *geometry.GetValue());
-  if (!predicted) return Result<std::vector<PathData>>::Failure(*predicted.GetError());
+  if (!predicted) return Result<void>::Failure(*predicted.GetError());
   auto outline = OutlineFromVector(desc, *predicted.GetValue());
   const auto globalized = GlobalizeOutline(outline, *geometry.GetValue(), desc);
-  if (!globalized) return Result<std::vector<PathData>>::Failure(*globalized.GetError());
+  if (!globalized) return Result<void>::Failure(*globalized.GetError());
   EnforceHandleProgress(outline, desc);
   EnforceContinuity(outline, desc);
-  std::vector<PathData> result;
   for (const auto& contour : outline) {
     for (const auto& command : contour) {
-      PathData path{command.key, {}};
+      std::array<Point2f, 3> points{};
+      std::size_t count = 0;
       for (const auto point : command.points) {
         if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
             std::abs(point.x) > std::numeric_limits<float>::max() ||
             std::abs(point.y) > std::numeric_limits<float>::max()) {
-          return Result<std::vector<PathData>>::Failure(
+          return Result<void>::Failure(
               {JianziErrorCode::InvalidGeometry,
                "StrokeDesc produced a non-finite path point: " + desc.type});
         }
-        path.pts.push_back({static_cast<float>(point.x), static_cast<float>(point.y)});
+        points[count++] = {static_cast<float>(point.x), static_cast<float>(point.y)};
       }
-      result.push_back(std::move(path));
+      sink(command.key, points.data(), count);
     }
   }
-  return Result<std::vector<PathData>>::Success(std::move(result));
+  return Result<void>::Success();
 }
 
 }  // namespace
@@ -696,12 +725,28 @@ Result<std::vector<PathData>> StrokeDescRenderer::Render(const std::vector<Strok
       return Result<std::vector<PathData>>::Failure(
           {JianziErrorCode::InvalidStrokeDesc, "Unknown StrokeDesc: " + stroke.desc});
     }
-    auto path = RenderOne(found->second, stroke);
-    if (!path) return Result<std::vector<PathData>>::Failure(*path.GetError());
-    result.insert(result.end(), std::make_move_iterator(path.GetValue()->begin()),
-                  std::make_move_iterator(path.GetValue()->end()));
+    auto status = RenderOne(found->second, stroke, [&](PathKey key, const Point2f* points, std::size_t count) {
+      result.push_back({key, {points, points + count}});
+    });
+    if (!status) return Result<std::vector<PathData>>::Failure(*status.GetError());
   }
   return Result<std::vector<PathData>>::Success(std::move(result));
+}
+
+Result<std::optional<BoundingBox>> StrokeDescRenderer::Measure(const std::vector<Stroke>& strokes) const {
+  CurveBounds bounds;
+  for (const auto& stroke : strokes) {
+    const auto found = impl_->descriptions.find(stroke.desc);
+    if (found == impl_->descriptions.end()) {
+      return Result<std::optional<BoundingBox>>::Failure(
+          {JianziErrorCode::InvalidStrokeDesc, "Unknown StrokeDesc: " + stroke.desc});
+    }
+    const auto status = RenderOne(found->second, stroke, [&](PathKey key, const Point2f* points, std::size_t count) {
+      bounds.AddCommand(key, points, count);
+    });
+    if (!status) return Result<std::optional<BoundingBox>>::Failure(*status.GetError());
+  }
+  return Result<std::optional<BoundingBox>>::Success(bounds.Get());
 }
 
 }  // namespace qin

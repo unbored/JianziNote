@@ -310,9 +310,13 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
         }
     }
 
+    const auto add_natural = [&](const std::string& name, const std::string& type, std::u32string decoded) {
+        const auto first = decoded.front(); // Glyph and alias names were validated nonempty above.
+        context->m_natural_candidates[first].push_back({{name, type}, std::move(decoded)});
+    };
     for (const auto& [name, glyph] : context->m_library.glyphs) {
-        const auto decoded = utf8::Decode(name);
-        context->m_naturalList.push_back({name, glyph.type, decoded.GetValue()->size()});
+        auto decoded = utf8::Decode(name);
+        add_natural(name, glyph.type, std::move(*decoded.GetValue()));
     }
     const auto aliases = Member(library, "aliases");
     if (aliases && !aliases->is_array()) {
@@ -329,7 +333,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
         const auto raw_target = target_source->get<std::string>();
         auto target = raw_target;
         target.erase(std::remove(target.begin(), target.end(), ' '), target.end());
-        const auto decoded = utf8::Decode(name);
+        auto decoded = utf8::Decode(name);
         const auto target_decoded = utf8::Decode(target);
         // Match the web's default category for a direct glyph alias.
         // Formula and fallback targets still default to Other.
@@ -356,12 +360,13 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
         context->m_library.aliases.emplace(name, target);
         // A glyph shadows an identically named alias, including its category.
         if (context->m_library.glyphs.find(name) == context->m_library.glyphs.end())
-            context->m_naturalList.push_back({name, type, decoded.GetValue()->size()});
+            add_natural(name, type, std::move(*decoded.GetValue()));
     }
-    const auto compare = [](const JianziInfo& a, const JianziInfo& b) {
-        return a.codepoint_count != b.codepoint_count ? a.codepoint_count > b.codepoint_count : a.name > b.name;
+    const auto compare = [](const NaturalCandidate& a, const NaturalCandidate& b) {
+        return a.name.size() != b.name.size() ? a.name.size() > b.name.size() : a.info.name > b.info.name;
     };
-    std::sort(context->m_naturalList.begin(), context->m_naturalList.end(), compare);
+    for (auto& entry : context->m_natural_candidates)
+        std::sort(entry.second.begin(), entry.second.end(), compare);
     context->m_renderer = std::move(renderer);
     context->m_layout = layout;
     return Result<std::unique_ptr<JianziContext>>::Success(std::move(context));
