@@ -388,21 +388,26 @@ Result<CompiledDescription> CompileDescription(const nlohmann::json& source) {
   return Result<CompiledDescription>::Success(std::move(result));
 }
 
-Result<void> MakeGeometry(const Stroke& stroke, Geometry& result) {
-  if (!std::isfinite(stroke.width) || stroke.width <= 0) {
+Result<void> MakeGeometry(const Stroke& stroke, Geometry& result,
+                          const Transform* transform, float weight) {
+  const float width = transform ? stroke.width * weight : stroke.width;
+  if (!std::isfinite(width) || width <= 0) {
     return Result<void>::Failure(
         {JianziErrorCode::InvalidGeometry, "StrokeDesc stroke width must be positive."});
   }
   result.nodes.clear();
   result.segments.clear();
   result.nodes.reserve(stroke.vertice.size());
-  result.width = stroke.width;
+  result.width = width;
   for (const auto& vertex : stroke.vertice) {
-    if (!std::isfinite(vertex.pt.x) || !std::isfinite(vertex.pt.y)) {
+    // Match the original temporary Stroke: round each affine result to float
+    // before feeding it to the double-precision model.
+    const Point2f point = transform ? transform->Apply(vertex.pt) : vertex.pt;
+    if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
       return Result<void>::Failure(
           {JianziErrorCode::InvalidGeometry, "StrokeDesc skeleton contains a non-finite node."});
     }
-    result.nodes.push_back({vertex.pt.x, vertex.pt.y});
+    result.nodes.push_back({point.x, point.y});
   }
   if (result.nodes.size() < 2) {
     return Result<void>::Failure(
@@ -718,8 +723,9 @@ struct RenderScratch {
 };
 
 template <typename Sink>
-Result<void> RenderOne(const CompiledDescription& desc, const Stroke& stroke, RenderScratch& scratch, Sink&& sink) {
-  const auto geometry = MakeGeometry(stroke, scratch.geometry);
+Result<void> RenderOne(const CompiledDescription& desc, const Stroke& stroke, RenderScratch& scratch,
+                       Sink&& sink, const Transform* transform = nullptr, float weight = 1) {
+  const auto geometry = MakeGeometry(stroke, scratch.geometry, transform, weight);
   if (!geometry) return geometry;
   const auto predicted = PredictVector(desc, scratch.geometry, scratch.features, scratch.predictions);
   if (!predicted) return predicted;
@@ -748,6 +754,13 @@ Result<void> RenderOne(const CompiledDescription& desc, const Stroke& stroke, Re
 }
 
 }  // namespace
+
+struct StrokeDescRenderer::MeasureScratch::Storage {
+  RenderScratch scratch;
+};
+
+StrokeDescRenderer::MeasureScratch::MeasureScratch() = default;
+StrokeDescRenderer::MeasureScratch::~MeasureScratch() = default;
 
 struct StrokeDescRenderer::Impl {
   std::unordered_map<std::string, CompiledDescription> descriptions;
@@ -801,8 +814,15 @@ Result<std::vector<PathData>> StrokeDescRenderer::Render(const std::vector<Strok
 }
 
 Result<std::optional<BoundingBox>> StrokeDescRenderer::Measure(const std::vector<Stroke>& strokes) const {
+  MeasureScratch workspace;
+  return Measure(strokes, workspace, nullptr, 1);
+}
+
+Result<std::optional<BoundingBox>> StrokeDescRenderer::Measure(const std::vector<Stroke>& strokes,
+    MeasureScratch& workspace, const Transform* transform, float weight) const {
   CurveBounds bounds;
-  RenderScratch scratch;
+  if (!workspace.m_storage) workspace.m_storage = std::make_unique<MeasureScratch::Storage>();
+  auto& scratch = workspace.m_storage->scratch;
   for (const auto& stroke : strokes) {
     const auto found = impl_->descriptions.find(stroke.desc);
     if (found == impl_->descriptions.end()) {
@@ -811,7 +831,7 @@ Result<std::optional<BoundingBox>> StrokeDescRenderer::Measure(const std::vector
     }
     const auto status = RenderOne(found->second, stroke, scratch, [&](PathKey key, const Point2f* points, std::size_t count) {
       bounds.AddCommand(key, points, count);
-    });
+    }, transform, weight);
     if (!status) return Result<std::optional<BoundingBox>>::Failure(*status.GetError());
   }
   return Result<std::optional<BoundingBox>>::Success(bounds.Get());

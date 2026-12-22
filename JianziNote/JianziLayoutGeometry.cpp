@@ -1,4 +1,5 @@
 #include "JianziLayoutEngine.hpp"
+#include <cstring>
 
 namespace qin {
 
@@ -210,7 +211,12 @@ auto Jianzi::LayoutEngine::Evaluation::Distribute(Item& item, BoundingBox box, c
         auto adjusted = cap;
         adjusted.tl.y = top + (cap.tl.y - top) * ratio;
         adjusted.br.y = bottom - (bottom - cap.br.y) * ratio;
-        if (!provisional) {
+        // Adjusted skeleton nodes depend on the segment ratio and original
+        // host, not on the current trial's allocation and weight.
+        if (!provisional &&
+            (!a.placement.capsule_adjusted ||
+             std::memcmp(&a.placement.capsule_ratio, &ratio, sizeof(ratio)) != 0)) {
+            a.ink.InvalidatePlaced();
             a.placement.capsule_ratio = ratio;
             a.placement.capsule_adjusted = true;
             a.placement.adjusted = a.source->glyph->strokes;

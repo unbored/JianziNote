@@ -47,28 +47,34 @@ auto Jianzi::LayoutEngine::Evaluation::InkBounds(Item& leaf, bool original) -> c
     checked = true;
     const auto& transform = leaf.placement.transform;
     const std::array<float, 5> key{transform.tx, transform.ty, transform.sx, transform.sy, leaf.placement.weight};
-    const bool reuse = !original && !leaf.placement.capsule_adjusted;
-    if (reuse && leaf.ink.previous_ink_checked &&
-        std::memcmp(key.data(), leaf.ink.previous_key.data(), key.size() * sizeof(float)) == 0) {
-        cached = leaf.ink.previous_ink;
-        return cached ? &*cached : nullptr;
-    }
-    if (reuse) {
-        leaf.ink.previous_ink_checked = true;
-        leaf.ink.previous_key = key;
-        leaf.ink.previous_ink.reset();
-    }
-    auto strokes = original || !leaf.placement.capsule_adjusted ? leaf.source->glyph->strokes : leaf.placement.adjusted;
-    for (auto& stroke : strokes) {
-        if (!original) {
-            stroke.width *= leaf.placement.weight;
-            for (auto& vertex : stroke.vertice) vertex.pt = leaf.placement.transform.Apply(vertex.pt);
+    // Per-leaf samples use the actual float transform; adjusted skeleton
+    // changes clear the history before it can be reused.
+    auto& samples = leaf.ink.samples;
+    constexpr std::size_t SampleLimit = 32;
+    if (!original) {
+        auto index = samples.size() < SampleLimit ? samples.size() : leaf.ink.next_sample;
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            index = index == 0 ? samples.size() - 1 : index - 1;
+            if (std::memcmp(key.data(), samples[index].key.data(), key.size() * sizeof(float)) == 0) {
+                cached = samples[index].bounds;
+                return cached ? &*cached : nullptr;
+            }
         }
     }
-    const auto bounds = renderer->Measure(strokes);
-    if (!bounds) return nullptr; // An unusable trial cannot contribute whitespace.
-    if (*bounds.GetValue()) cached = Bounds{**bounds.GetValue(), false};
-    if (reuse) leaf.ink.previous_ink = cached;
+    const auto& strokes = original || !leaf.placement.capsule_adjusted ?
+                          leaf.source->glyph->strokes : leaf.placement.adjusted;
+    const auto bounds = renderer->Measure(strokes, measure_scratch, original ? nullptr : &transform,
+                                          leaf.placement.weight);
+    // An unusable trial cannot contribute whitespace.
+    if (bounds && *bounds.GetValue()) cached = Bounds{**bounds.GetValue(), false};
+    if (!original) {
+        if (samples.size() < SampleLimit)
+            samples.push_back({key, cached});
+        else {
+            samples[leaf.ink.next_sample] = {key, cached};
+            leaf.ink.next_sample = (leaf.ink.next_sample + 1) % SampleLimit;
+        }
+    }
     return cached ? &*cached : nullptr;
 }
 

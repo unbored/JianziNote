@@ -56,9 +56,19 @@ struct Jianzi::LayoutEngine::Evaluation {
             std::optional<Bounds> source_ink, placed_ink;
             bool source_ink_checked = false;
             bool placed_ink_checked = false;
-            std::array<float, 5> previous_key{};
-            std::optional<Bounds> previous_ink;
-            bool previous_ink_checked = false;
+            struct Sample {
+                std::array<float, 5> key;
+                std::optional<Bounds> bounds;
+            };
+            std::vector<Sample> samples;
+            std::size_t next_sample = 0;
+
+            void InvalidatePlaced() {
+                placed_ink.reset();
+                placed_ink_checked = false;
+                samples.clear();
+                next_sample = 0;
+            }
         } ink;
         struct Placement {
             BoundingBox allocation;
@@ -103,6 +113,7 @@ struct Jianzi::LayoutEngine::Evaluation {
     bool subtree_aspect = true;
     Item* aspect_scope = nullptr;
     float scope_width = 1, scope_height = 1;
+    StrokeDescRenderer::MeasureScratch measure_scratch;
 
     float DistanceWidth() const { return reference_phase ? 0 : config.border_width; }
     static float Epsilon() { return 1e-9f; }

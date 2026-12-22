@@ -10,6 +10,7 @@
 #include "BoundingBox.hpp"
 #include "Result.hpp"
 #include "Stroke.hpp"
+#include "Transform.hpp"
 #include "VectorPath.hpp"
 
 namespace qin {
@@ -24,6 +25,21 @@ class StrokeDescRenderer {
   bool Contains(std::string_view name) const;
   Result<std::vector<PathData>> Render(const std::vector<Stroke>& strokes) const;
   Result<std::optional<BoundingBox>> Measure(const std::vector<Stroke>& strokes) const;
+
+  // Capacity-only workspace, scoped to one layout evaluation; retains no rendered results.
+  class MeasureScratch {
+   public:
+    MeasureScratch();
+    ~MeasureScratch();
+
+   private:
+    friend class StrokeDescRenderer;
+    struct Storage;
+    std::unique_ptr<Storage> m_storage;
+  };
+
+  Result<std::optional<BoundingBox>> Measure(const std::vector<Stroke>& strokes,
+      MeasureScratch& workspace, const Transform* transform, float weight) const;
 
  private:
   struct Impl;
