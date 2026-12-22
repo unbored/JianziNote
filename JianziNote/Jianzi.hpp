@@ -35,6 +35,9 @@ class Jianzi {
   Jianzi(const Jianzi &other);
   Jianzi &operator=(const Jianzi &other) noexcept;
 
+  // Ordinary assignment keeps the destination unchanged across libraries.
+  Result<void> TryAssign(const Jianzi &other);
+
   Jianzi(Jianzi &&other) noexcept;
   Jianzi &operator=(Jianzi &&other) noexcept;
 
@@ -196,6 +199,10 @@ class JianziLibrary {
   Result<std::string> ParseNatural(const char *u8_str) const;
 
  private:
+  struct ParseState;
+  Result<Jianzi> ParseImpl(const char* u8_str, ParseState& state) const;
+  Result<std::string> ParseNaturalImpl(const char* u8_str, ParseState& state) const;
+
   explicit JianziLibrary(std::unique_ptr<JianziContext> context);
 
   std::unique_ptr<JianziContext> m_context;

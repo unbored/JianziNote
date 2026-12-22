@@ -28,6 +28,14 @@ namespace qin
 
 namespace {
 
+bool FitsFloat(double value) {
+    return std::isfinite(value) && std::abs(value) <= std::numeric_limits<float>::max();
+}
+
+void RemoveAsciiSpaces(std::u32string& value) {
+    value.erase(std::remove(value.begin(), value.end(), U' '), value.end());
+}
+
 struct JianziInfo {
     std::string name;
     std::string type = "Other";
@@ -135,7 +143,7 @@ bool ReadPoint(const nlohmann::json& source, Point2f& output) {
     }
     const auto x = source[0].get<double>();
     const auto y = source[1].get<double>();
-    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    if (!FitsFloat(x) || !FitsFloat(y)) return false;
     output = {static_cast<float>(x), static_cast<float>(y)};
     return std::isfinite(output.x) && std::isfinite(output.y);
 }
@@ -296,8 +304,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
                         const auto px = Member(command, x), py = Member(command, y);
                         if (!px || !py || !px->is_number() || !py->is_number()) return false;
                         const auto a = px->get<double>(), b = py->get<double>();
-                        if (!std::isfinite(a) || !std::isfinite(b) ||
-                            !std::isfinite(static_cast<float>(a)) || !std::isfinite(static_cast<float>(b))) return false;
+                        if (!FitsFloat(a) || !FitsFloat(b)) return false;
                         compiled.pts.push_back({static_cast<float>(a), static_cast<float>(b)});
                         return true;
                     };
@@ -329,7 +336,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
                     "Glyph " + source.key() + " references unknown StrokeDesc " + stroke.desc + ".");
             }
             const auto stroke_width = width->get<double>();
-            if (!std::isfinite(stroke_width)) {
+            if (!FitsFloat(stroke_width)) {
                 return LibraryError<std::unique_ptr<JianziContext>>("Glyph stroke width is invalid: " + source.key());
             }
             stroke.width = static_cast<float>(stroke_width);
@@ -342,7 +349,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
                 const auto px = x->get<double>();
                 const auto py = y->get<double>();
                 std::string region = "Top";
-                if (!std::isfinite(px) || !std::isfinite(py) || !OptionalString(vertex, "region", region)) {
+                if (!FitsFloat(px) || !FitsFloat(py) || !OptionalString(vertex, "region", region)) {
                     return LibraryError<std::unique_ptr<JianziContext>>("Glyph stroke node is invalid: " + source.key());
                 }
                 stroke.vertice.push_back({{static_cast<float>(px), static_cast<float>(py)},
@@ -371,7 +378,9 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
             return LibraryError<std::unique_ptr<JianziContext>>("Alias names and targets must be strings.");
         }
         const auto name = name_source->get<std::string>();
-        const auto target = target_source->get<std::string>();
+        const auto raw_target = target_source->get<std::string>();
+        auto target = raw_target;
+        target.erase(std::remove(target.begin(), target.end(), ' '), target.end());
         const auto decoded = utf8::Decode(name);
         const auto target_decoded = utf8::Decode(target);
         // Match the web's default category for a direct glyph alias.
@@ -390,7 +399,7 @@ Result<std::unique_ptr<JianziContext>> JianziContext::Create(const nlohmann::jso
         // Annotation-only names constrain track boundaries, not single-glyph
         // natural parsing. Registering them here would create a self-reference.
         if (natural_annotation) {
-            if (!target.empty())
+            if (!raw_target.empty())
                 return LibraryError<std::unique_ptr<JianziContext>>("Natural annotation alias target must be empty.");
             continue;
         }
@@ -473,6 +482,13 @@ Jianzi& Jianzi::operator=(Jianzi&& other) noexcept {
     return *this;
 }
 
+Result<void> Jianzi::TryAssign(const Jianzi& other) {
+    if (!HasSameContext(other))
+        return Result<void>::Failure({JianziErrorCode::ContextMismatch, "Cannot assign Jianzi objects from different libraries."});
+    if (this != &other) CopyData(other);
+    return Result<void>::Success();
+}
+
 bool Jianzi::HasSameContext(const Jianzi& other) const noexcept {
     return std::addressof(m_context) == std::addressof(other.m_context);
 }
@@ -543,19 +559,31 @@ const std::map<char32_t, JianziOperator> c_jianzi_operators = {
     {U'*', {[](const Jianzi& j1, const Jianzi& j2) { return j1 * j2; }, 5}},
 };
 
+struct JianziLibrary::ParseState {
+    std::vector<std::string> active_aliases;
+    size_t expansions = 0;
+};
+
 Result<Jianzi> JianziLibrary::Parse(const char* u8_str) const {
+    ParseState state;
+    return ParseImpl(u8_str, state);
+}
+
+Result<Jianzi> JianziLibrary::ParseImpl(const char* u8_str, ParseState& state) const {
+    struct RestoreAliasPath {
+        ParseState& state;
+        size_t depth;
+        ~RestoreAliasPath() { state.active_aliases.resize(depth); }
+    } restore{state, state.active_aliases.size()};
+    // An expansion owns its injected parenthesized prefix, not the original suffix.
+    std::vector<size_t> alias_suffix_sizes;
     Jianzi result(*m_context);
 
     auto decoded_input = utf8::Decode(u8_str ? std::string_view(u8_str) : std::string_view{});
     if (!decoded_input) return Result<Jianzi>::Failure(*decoded_input.GetError());
     auto str = std::move(*decoded_input.GetValue());
 
-    // 清除所有空格
-    auto ws_pos = str.find(U' ');
-    while (ws_pos != str.npos) {
-        str = str.erase(ws_pos);
-        ws_pos = str.find(U' ');
-    }
+    RemoveAsciiSpaces(str);
 
     if (str.empty()) return Result<Jianzi>::Success(std::move(result));
 
@@ -564,7 +592,6 @@ Result<Jianzi> JianziLibrary::Parse(const char* u8_str) const {
 
     std::stack<Jianzi> values;
     std::stack<char32_t> operators;
-    size_t alias_expansions = 0;
 
     // 定义使用运算符op进行运算的函数
     auto Calc = [&values](char32_t op) -> Result<void> {
@@ -591,6 +618,10 @@ Result<Jianzi> JianziLibrary::Parse(const char* u8_str) const {
     };
 
     while (str.length() > 0) {
+        while (!alias_suffix_sizes.empty() && str.size() <= alias_suffix_sizes.back()) {
+            alias_suffix_sizes.pop_back();
+            state.active_aliases.pop_back();
+        }
         // std::cout << str << std::endl;
         // 寻找运算符的位置，获得运算及优先级
         auto sub_pos = std::find_if(str.begin(), str.end(),
@@ -611,11 +642,16 @@ Result<Jianzi> JianziLibrary::Parse(const char* u8_str) const {
                     if (alias == m_context->m_library.aliases.end()) {
                         values.push(Jianzi(*m_context, name.c_str()));
                     } else {
-                        if (++alias_expansions > 1024) {
+                        if (std::find(state.active_aliases.begin(), state.active_aliases.end(), name) != state.active_aliases.end()) {
                             return Result<Jianzi>::Failure(
-                                {JianziErrorCode::AliasCycle,
-                                 "Alias expansion did not terminate; the library probably contains a cycle."});
+                                {JianziErrorCode::AliasCycle, "Recursive alias expansion: " + name});
                         }
+                        if (++state.expansions > 1024) {
+                            return Result<Jianzi>::Failure(
+                                {JianziErrorCode::InvalidFormula, "Alias expansion limit exceeded."});
+                        }
+                        state.active_aliases.push_back(name);
+                        alias_suffix_sizes.push_back(str.end() - sub_pos);
                         auto decoded_alias = utf8::Decode(alias->second);
                         if (!decoded_alias) return Result<Jianzi>::Failure(*decoded_alias.GetError());
                         str = U"(" + *decoded_alias.GetValue() + U")" + str.substr(sub_pos - str.begin());
@@ -661,7 +697,7 @@ Result<Jianzi> JianziLibrary::Parse(const char* u8_str) const {
                 const auto sub = str.substr(curr_quote + 1, next_quote - curr_quote - 1);
                 auto sub_utf8 = utf8::Encode(sub);
                 if (!sub_utf8) return Result<Jianzi>::Failure(*sub_utf8.GetError());
-                auto natural = ParseNatural(sub_utf8.GetValue()->c_str());
+                auto natural = ParseNaturalImpl(sub_utf8.GetValue()->c_str(), state);
                 if (!natural) return Result<Jianzi>::Failure(*natural.GetError());
                 auto rep = utf8::Decode(*natural.GetValue());
                 if (!rep) return Result<Jianzi>::Failure(*rep.GetError());
@@ -727,16 +763,16 @@ Result<Jianzi> JianziLibrary::Parse(const char* u8_str) const {
 }
 
 Result<std::string> JianziLibrary::ParseNatural(const char* u8_str) const {
+    ParseState state;
+    return ParseNaturalImpl(u8_str, state);
+}
+
+Result<std::string> JianziLibrary::ParseNaturalImpl(const char* u8_str, ParseState& state) const {
     // 初始化输入
     auto decoded_input = utf8::Decode(u8_str ? std::string_view(u8_str) : std::string_view{});
     if (!decoded_input) return Result<std::string>::Failure(*decoded_input.GetError());
     auto input = std::move(*decoded_input.GetValue());
-    // 清除所有空格
-    auto ws_pos = input.find(U' ');
-    while (ws_pos != input.npos) {
-        input = input.erase(ws_pos);
-        ws_pos = input.find(U' ');
-    }
+    RemoveAsciiSpaces(input);
     size_t input_length = input.length();
 
     if (input_length == 0) {
@@ -744,7 +780,7 @@ Result<std::string> JianziLibrary::ParseNatural(const char* u8_str) const {
         return Result<std::string>::Success(std::string{});
     } else if (input.front() == U'(' && input.back() == U')') {
         // 内容为公式，原样返回
-        return Result<std::string>::Success(std::string(u8_str));
+        return utf8::Encode(input);
     }
 
     // Compare complete segmentations rather than committing to a longest
@@ -885,7 +921,10 @@ Result<std::string> JianziLibrary::ParseNatural(const char* u8_str) const {
         // Capsule placement takes precedence over ordinary natural-input types.
         // Keep the specialized MainComplex/MainShu grouping rules below.
         if (pos < info_list.size() && prev_type != "MainComplex" && prev_type != "MainShu") {
-            const auto current = Parse(current_name.c_str());
+            const auto current = ParseImpl(current_name.c_str(), state);
+            if (!current && (current.GetError()->code == JianziErrorCode::AliasCycle ||
+                             state.expansions > 1024))
+                return Result<std::string>::Failure(*current.GetError());
             if (current && current.GetValue()->m_node && !current.GetValue()->m_node->operation &&
                 current.GetValue()->m_node->capsule) {
                 ret += "*";
@@ -895,7 +934,7 @@ Result<std::string> JianziLibrary::ParseNatural(const char* u8_str) const {
                 }
                 std::string remaining;
                 for (size_t i = pos; i < info_list.size(); ++i) remaining += info_list[i].name;
-                auto content = ParseNatural(remaining.c_str());
+                auto content = ParseNaturalImpl(remaining.c_str(), state);
                 if (!content) return content;
                 ret += "(" + *content.GetValue() + ")";
                 return Result<std::string>::Success(std::move(ret));
@@ -907,7 +946,7 @@ Result<std::string> JianziLibrary::ParseNatural(const char* u8_str) const {
         if ((prev_type == "GraceSide" || prev_type == "GraceAbove") && pos < info_list.size()) {
             std::string remaining;
             for (size_t i = pos; i < info_list.size(); ++i) remaining += info_list[i].name;
-            auto content = ParseNatural(remaining.c_str());
+            auto content = ParseNaturalImpl(remaining.c_str(), state);
             if (!content) return content;
             ret.insert(group_start, "(");
             ret += (prev_type == "GraceSide" ? "<(" : "/(");
@@ -1069,6 +1108,9 @@ Result<std::vector<PathData>> qin::Jianzi::RenderPath() const {
                       m_context.m_layout.normalization_scale;
             point.y = (point.y - m_context.m_layout.normalization_ty) /
                       m_context.m_layout.normalization_scale;
+            if (!std::isfinite(point.x) || !std::isfinite(point.y))
+                return Result<std::vector<PathData>>::Failure(
+                    {JianziErrorCode::InvalidGeometry, "Output normalization produced invalid coordinates."});
         }
     }
     return paths;

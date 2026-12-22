@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -634,7 +635,9 @@ Result<std::vector<PathData>> RenderOne(const CompiledDescription& desc, const S
     for (const auto& command : contour) {
       PathData path{command.key, {}};
       for (const auto point : command.points) {
-        if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+        if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+            std::abs(point.x) > std::numeric_limits<float>::max() ||
+            std::abs(point.y) > std::numeric_limits<float>::max()) {
           return Result<std::vector<PathData>>::Failure(
               {JianziErrorCode::InvalidGeometry,
                "StrokeDesc produced a non-finite path point: " + desc.type});
