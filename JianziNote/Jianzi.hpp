@@ -143,6 +143,7 @@ class Jianzi {
     bool aspect_fallback = false;
   };
   struct LayoutEngine {
+    struct Evaluation;
     static Result<LayoutOutput> Run(const Node &root, const Layout &layout, bool render = true,
                                     const StrokeDescRenderer *renderer = nullptr);
   };

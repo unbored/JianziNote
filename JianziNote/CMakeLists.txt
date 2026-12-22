@@ -16,7 +16,13 @@ add_library(${MODULE_NAME} ${PROJECT_LINK_DYNAMIC_STATIC}
     BoundingBox.cpp
     Cbor.cpp
     Jianzi.cpp
+    JianziLibrary.cpp
+    JianziFormulaParser.cpp
+    JianziNaturalParser.cpp
     JianziLayout.cpp
+    JianziLayoutTopology.cpp
+    JianziLayoutGeometry.cpp
+    JianziLayoutAspect.cpp
     StrokeDescRenderer.cpp
     Utf8.cpp
 )

@@ -33,9 +33,15 @@ alias 支持可选 `natural: true`，表示仅供上层注释切分的自然组�
 
 JianziNote 项目内部默认使用左上角为 (0,0)、右下角为 (1,1) 的设计坐标。减字可用可选的 `range_box: {top_left:[x,y], bottom_right:[x,y]}` 指定自己的外部范围框，省略时为标准 0～1；范围框不是骨架包围框。单字独立渲染时保持原坐标，参与组合时以范围框为计算基准。
 
+### C++ 内部模块
+
+- `JianziLibrary.cpp` 加载 CBOR，校验并构建字库上下文；`Jianzi.cpp` 负责减字的值语义、组合与渲染入口。
+- `JianziFormulaParser.cpp` 负责显式公式，`JianziNaturalParser.cpp` 负责自然输入分词和组合规则；引号与别名展开共用单次解析状态。
+- `JianziLayout.cpp` 编排布局阶段；`JianziLayoutTopology.cpp` 确定拓扑与退让约束，`JianziLayoutGeometry.cpp` 分配空间并放置组件，`JianziLayoutAspect.cpp` 试算比例与外围留白。拓扑、约束、求解变量和试算结果分别保存，原始减字结构仍不变。
+
 ### 组合布局
 
-运算符只构建保留原始骨架的二叉结构；结构确定后，由内部 `JianziLayout.cpp` 统一计算单字交互、segment 分配和实际变换，不再逐次运算后直接缩放骨架。
+运算符只构建保留原始骨架的二叉结构；结构确定后，由内部布局引擎统一计算单字交互、segment 分配和实际变换，不再逐次运算后直接缩放骨架。
 
 - 退让落实到真正相接的单字，不再把组合的边界标记施加给其中全部单字。一对多冲突时，新增 segment 分配到多的一侧；连通的多对多冲突暂返回 `InvalidGeometry`。
 - 最外围每一边保留自身骨架（包含 capsule）到范围框的绝对留白，不使用统一最小留白。比例限制形成的空白满足退让时，只补差额；`border_width` 允许负值。
