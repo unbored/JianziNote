@@ -8,6 +8,7 @@
 #include <cassert>
 #include <initializer_list>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -85,6 +86,33 @@ struct PointSemantic {
   double orientation_lock = 0;
 };
 
+struct FrameBinding {
+  size_t segment_index;
+  PointSemantic semantic;
+
+  bool operator==(const FrameBinding& other) const {
+    return segment_index == other.segment_index &&
+           semantic.present == other.semantic.present &&
+           semantic.node_index == other.semantic.node_index &&
+           std::memcmp(&semantic.influence, &other.semantic.influence, sizeof(double)) == 0 &&
+           std::memcmp(&semantic.orientation_lock, &other.semantic.orientation_lock, sizeof(double)) == 0;
+  }
+};
+
+struct FrameBindingHash {
+  std::size_t operator()(const FrameBinding& binding) const noexcept {
+    std::size_t hash = binding.segment_index;
+    const auto mix = [&](std::size_t value) {
+      hash ^= value + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+    };
+    mix(binding.semantic.node_index);
+    mix(binding.semantic.present);
+    mix(std::hash<double>{}(binding.semantic.influence));
+    mix(std::hash<double>{}(binding.semantic.orientation_lock));
+    return hash;
+  }
+};
+
 struct CompiledDescription {
   std::string type;
   std::vector<double> means;
@@ -97,7 +125,8 @@ struct CompiledDescription {
   std::vector<double> residual_limits;
   std::vector<std::vector<PathKey>> outline_template;
   std::vector<size_t> point_segment_bindings;
-  std::vector<PointSemantic> point_semantics;
+  std::vector<size_t> point_frame_indices;
+  std::vector<FrameBinding> frame_bindings;
   bool semantic_coordinates = false;
   std::vector<std::vector<bool>> smooth_joins;
 };
@@ -251,7 +280,7 @@ Result<CompiledDescription> CompileDescription(const nlohmann::json& source) {
   }
   result.semantic_coordinates = coordinate_system == "node-width-blend-v1" ||
                                 coordinate_system == "node-width-orientation-lock-v2";
-  result.point_semantics.resize(point_count);
+  std::vector<PointSemantic> point_semantics(point_count);
   if (const auto semantics = Member(*model, "point_semantics")) {
     if (!semantics->is_array() || semantics->size() > point_count) {
       return DescriptionError("StrokeDesc point semantics have invalid dimensions: " + result.type);
@@ -264,7 +293,7 @@ Result<CompiledDescription> CompileDescription(const nlohmann::json& source) {
           (node_index->is_number_integer() && node_index->get<std::int64_t>() < 0)) {
         return DescriptionError("StrokeDesc semantic node index is invalid: " + result.type);
       }
-      auto& semantic = result.point_semantics[index];
+      auto& semantic = point_semantics[index];
       semantic.present = true;
       semantic.node_index = node_index->get<size_t>();
       if (const auto influence = Member(value, "influence")) {
@@ -332,8 +361,8 @@ Result<CompiledDescription> CompileDescription(const nlohmann::json& source) {
         result.smooth_joins[ci].size() == segments) {
       const auto last = point_offset + points - 1;
       result.point_segment_bindings[last] = result.point_segment_bindings[point_offset];
-      if (!result.point_semantics.empty())
-        result.point_semantics[last] = result.point_semantics[point_offset];
+      if (!point_semantics.empty())
+        point_semantics[last] = point_semantics[point_offset];
       for (size_t axis = 0; axis < 2; ++axis) {
         const auto from = point_offset * 2 + axis, to = last * 2 + axis;
         for (size_t row = 0; row < result.input_count; ++row)
@@ -346,42 +375,55 @@ Result<CompiledDescription> CompileDescription(const nlohmann::json& source) {
     }
     point_offset += points;
   }
+  if (result.semantic_coordinates) {
+    result.point_frame_indices.reserve(point_count);
+    std::unordered_map<FrameBinding, size_t, FrameBindingHash> indices;
+    for (size_t i = 0; i < point_count; ++i) {
+      const FrameBinding binding{result.point_segment_bindings[i], point_semantics[i]};
+      const auto [index, inserted] = indices.emplace(binding, result.frame_bindings.size());
+      if (inserted) result.frame_bindings.push_back(binding);
+      result.point_frame_indices.push_back(index->second);
+    }
+  }
   return Result<CompiledDescription>::Success(std::move(result));
 }
 
-Result<Geometry> MakeGeometry(const Stroke& stroke) {
+Result<void> MakeGeometry(const Stroke& stroke, Geometry& result) {
   if (!std::isfinite(stroke.width) || stroke.width <= 0) {
-    return Result<Geometry>::Failure(
+    return Result<void>::Failure(
         {JianziErrorCode::InvalidGeometry, "StrokeDesc stroke width must be positive."});
   }
-  Geometry result;
+  result.nodes.clear();
+  result.segments.clear();
+  result.nodes.reserve(stroke.vertice.size());
   result.width = stroke.width;
   for (const auto& vertex : stroke.vertice) {
     if (!std::isfinite(vertex.pt.x) || !std::isfinite(vertex.pt.y)) {
-      return Result<Geometry>::Failure(
+      return Result<void>::Failure(
           {JianziErrorCode::InvalidGeometry, "StrokeDesc skeleton contains a non-finite node."});
     }
     result.nodes.push_back({vertex.pt.x, vertex.pt.y});
   }
   if (result.nodes.size() < 2) {
-    return Result<Geometry>::Failure(
+    return Result<void>::Failure(
         {JianziErrorCode::InvalidGeometry, "StrokeDesc requires at least two skeleton nodes."});
   }
+  result.segments.reserve(result.nodes.size() - 1);
   for (size_t index = 1; index < result.nodes.size(); ++index) {
     const auto delta = result.nodes[index] - result.nodes[index - 1];
     const auto length = Length(delta);
     if (length < kEpsilon) {
-      return Result<Geometry>::Failure(
+      return Result<void>::Failure(
           {JianziErrorCode::InvalidGeometry, "StrokeDesc contains coincident adjacent skeleton nodes."});
     }
     const auto tangent = delta * (1.0 / length);
     result.segments.push_back({result.nodes[index - 1], tangent, {-tangent.y, tangent.x}, length});
   }
-  return Result<Geometry>::Success(std::move(result));
+  return Result<void>::Success();
 }
 
-std::vector<double> FeatureVector(const Geometry& geometry) {
-  std::vector<double> result;
+void FeatureVector(const Geometry& geometry, std::vector<double>& result) {
+  result.clear();
   result.reserve(geometry.segments.size() * 4 + 1);
   for (const auto& segment : geometry.segments) {
     result.push_back(segment.length);
@@ -394,17 +436,17 @@ std::vector<double> FeatureVector(const Geometry& geometry) {
     result.push_back(Dot(previous, current));
   }
   result.push_back(geometry.width);
-  return result;
 }
 
-Result<std::vector<double>> PredictVector(const CompiledDescription& desc, const Geometry& geometry) {
-  const auto raw = FeatureVector(geometry);
+Result<void> PredictVector(const CompiledDescription& desc, const Geometry& geometry,
+                           std::vector<double>& raw, std::vector<double>& output) {
+  FeatureVector(geometry, raw);
   if (raw.size() != desc.means.size()) {
-    return Result<std::vector<double>>::Failure(
+    return Result<void>::Failure(
         {JianziErrorCode::InvalidGeometry,
          "StrokeDesc feature count does not match the skeleton: " + desc.type});
   }
-  std::vector<double> output(desc.output_count, 0);
+  output.resize(desc.output_count);
   for (size_t column = 0; column < desc.output_count; ++column) output[column] = desc.weights[column];
   for (size_t row = 0; row < raw.size(); ++row) {
     const auto input = (raw[row] - desc.means[row]) * desc.inverse_scales[row];
@@ -420,19 +462,22 @@ Result<std::vector<double>> PredictVector(const CompiledDescription& desc, const
   }
   for (const auto value : output) {
     if (!std::isfinite(value)) {
-      return Result<std::vector<double>>::Failure(
+      return Result<void>::Failure(
           {JianziErrorCode::InvalidGeometry,
            "StrokeDesc predicted a non-finite outline: " + desc.type});
     }
   }
-  return Result<std::vector<double>>::Success(std::move(output));
+  return Result<void>::Success();
 }
 
-Outline OutlineFromVector(const CompiledDescription& desc, const std::vector<double>& vector) {
-  Outline result;
+void OutlineFromVector(const CompiledDescription& desc, const std::vector<double>& vector, Outline& result) {
+  result.resize(desc.outline_template.size());
   size_t offset = 0;
-  for (const auto& source : desc.outline_template) {
-    Contour contour;
+  for (size_t index = 0; index < result.size(); ++index) {
+    const auto& source = desc.outline_template[index];
+    auto& contour = result[index];
+    contour.clear();
+    contour.reserve(source.size());
     for (const auto key : source) {
       Command command{key, {}};
       for (size_t point = 0; point < PointCount(key); ++point) {
@@ -441,9 +486,7 @@ Outline OutlineFromVector(const CompiledDescription& desc, const std::vector<dou
       }
       contour.push_back(std::move(command));
     }
-    result.push_back(std::move(contour));
   }
-  return result;
 }
 
 struct Frame {
@@ -492,7 +535,18 @@ Result<Frame> SemanticFrame(const Geometry& geometry, size_t segment_index, cons
   return Result<Frame>::Success(frame);
 }
 
-Result<void> GlobalizeOutline(Outline& outline, const Geometry& geometry, const CompiledDescription& desc) {
+Result<void> GlobalizeOutline(Outline& outline, const Geometry& geometry, const CompiledDescription& desc,
+                              std::vector<Frame>& frames) {
+  frames.clear();
+  frames.reserve(desc.frame_bindings.size());
+  for (const auto& binding : desc.frame_bindings) {
+    if (binding.segment_index >= geometry.segments.size()) return Result<void>::Failure(
+        {JianziErrorCode::InvalidGeometry, "StrokeDesc point segment binding is out of range: " + desc.type});
+    const auto frame = SemanticFrame(geometry, binding.segment_index, binding.semantic);
+    if (!frame) return Result<void>::Failure(*frame.GetError());
+    frames.push_back(*frame.GetValue());
+  }
+
   size_t point_index = 0;
   for (auto& contour : outline) {
     for (auto& command : contour) {
@@ -504,9 +558,8 @@ Result<void> GlobalizeOutline(Outline& outline, const Geometry& geometry, const 
                "StrokeDesc point segment binding is out of range: " + desc.type});
         }
         if (desc.semantic_coordinates) {
-          const auto frame = SemanticFrame(geometry, segment_index, desc.point_semantics[point_index]);
-          if (!frame) return Result<void>::Failure(*frame.GetError());
-          point = frame.GetValue()->origin + frame.GetValue()->x * point.x + frame.GetValue()->y * point.y;
+          const auto& frame = frames[desc.point_frame_indices[point_index]];
+          point = frame.origin + frame.x * point.x + frame.y * point.y;
         } else {
           const auto& segment = geometry.segments[segment_index];
           point = segment.origin + segment.tangent * (point.x * segment.length) +
@@ -527,8 +580,9 @@ struct SegmentRef {
   bool implicit = false;
 };
 
-std::vector<SegmentRef> ContourSegments(const Contour& contour) {
-  std::vector<SegmentRef> result;
+void ContourSegments(const Contour& contour, std::vector<SegmentRef>& result) {
+  result.clear();
+  result.reserve(contour.size());
   Vec current;
   Vec first;
   bool has_current = false;
@@ -546,14 +600,19 @@ std::vector<SegmentRef> ContourSegments(const Contour& contour) {
       result.push_back({PathKey::LineTo, current, first, index, true});
     }
   }
-  return result;
+}
+
+Vec UnitWithChordFallback(Vec handle, const SegmentRef& segment) {
+  const auto length = Length(handle);
+  if (length > kEpsilon) return handle * (1.0 / length);
+  return Unit(segment.end - segment.start, {1, 0});
 }
 
 Vec StartTangent(const SegmentRef& segment, const Contour& contour) {
   if (!segment.implicit) {
     const auto& command = contour[segment.command_index];
     if (segment.key == PathKey::CubicTo && !command.points.empty()) {
-      return Unit(command.points.front() - segment.start, Unit(segment.end - segment.start, {1, 0}));
+      return UnitWithChordFallback(command.points.front() - segment.start, segment);
     }
     if (segment.key == PathKey::QuadTo && !command.points.empty()) {
       return Unit(command.points.front() - segment.start, {1, 0});
@@ -566,7 +625,7 @@ Vec EndTangent(const SegmentRef& segment, const Contour& contour) {
   if (!segment.implicit) {
     const auto& command = contour[segment.command_index];
     if (segment.key == PathKey::CubicTo && command.points.size() >= 2) {
-      return Unit(segment.end - command.points[1], Unit(segment.end - segment.start, {1, 0}));
+      return UnitWithChordFallback(segment.end - command.points[1], segment);
     }
     if (segment.key == PathKey::QuadTo && !command.points.empty()) {
       return Unit(segment.end - command.points.front(), {1, 0});
@@ -580,10 +639,12 @@ bool SmoothAt(const CompiledDescription& desc, size_t contour, size_t join) {
          desc.smooth_joins[contour][join];
 }
 
-void EnforceHandleProgress(Outline& outline, const CompiledDescription& desc) {
+void EnforceSmoothJoins(Outline& outline, const CompiledDescription& desc, std::vector<SegmentRef>& segments) {
   for (size_t contour_index = 0; contour_index < outline.size(); ++contour_index) {
     auto& contour = outline[contour_index];
-    const auto segments = ContourSegments(contour);
+    ContourSegments(contour, segments);
+    // Only control points are changed below, so the endpoint-based
+    // segment descriptors can be shared by both passes.
     size_t segment_index = 0;
     Vec current;
     bool has_current = false;
@@ -593,15 +654,19 @@ void EnforceHandleProgress(Outline& outline, const CompiledDescription& desc) {
         has_current = true;
       } else if (command.key == PathKey::CubicTo && has_current && command.points.size() == 3) {
         const auto end = command.points.back();
-        const auto chord = Unit(end - current, {1, 0});
-        const auto start = Dot(command.points[0] - current, chord);
-        const auto finish = Dot(end - command.points[1], chord);
-        if (SmoothAt(desc, contour_index, segment_index) && start < 0) {
-          command.points[0] = command.points[0] - chord * start;
-        }
-        if (!segments.empty() && SmoothAt(desc, contour_index, (segment_index + 1) % segments.size()) &&
-            finish < 0) {
-          command.points[1] = command.points[1] + chord * finish;
+        const bool smooth_start = SmoothAt(desc, contour_index, segment_index);
+        const bool smooth_end = !segments.empty() &&
+            SmoothAt(desc, contour_index, (segment_index + 1) % segments.size());
+        if (smooth_start || smooth_end) {
+          const auto chord = Unit(end - current, {1, 0});
+          if (smooth_start) {
+            const auto start = Dot(command.points[0] - current, chord);
+            if (start < 0) command.points[0] = command.points[0] - chord * start;
+          }
+          if (smooth_end) {
+            const auto finish = Dot(end - command.points[1], chord);
+            if (finish < 0) command.points[1] = command.points[1] + chord * finish;
+          }
         }
         current = end;
         ++segment_index;
@@ -612,13 +677,6 @@ void EnforceHandleProgress(Outline& outline, const CompiledDescription& desc) {
         ++segment_index;
       }
     }
-  }
-}
-
-void EnforceContinuity(Outline& outline, const CompiledDescription& desc) {
-  for (size_t contour_index = 0; contour_index < outline.size(); ++contour_index) {
-    auto& contour = outline[contour_index];
-    auto segments = ContourSegments(contour);
     if (segments.empty() || contour_index >= desc.smooth_joins.size() ||
         desc.smooth_joins[contour_index].size() != segments.size()) {
       continue;
@@ -650,18 +708,26 @@ void EnforceContinuity(Outline& outline, const CompiledDescription& desc) {
   }
 }
 
+
+struct RenderScratch {
+  Geometry geometry;
+  std::vector<double> features, predictions;
+  Outline outline;
+  std::vector<Frame> frames;
+  std::vector<SegmentRef> segments;
+};
+
 template <typename Sink>
-Result<void> RenderOne(const CompiledDescription& desc, const Stroke& stroke, Sink&& sink) {
-  const auto geometry = MakeGeometry(stroke);
-  if (!geometry) return Result<void>::Failure(*geometry.GetError());
-  const auto predicted = PredictVector(desc, *geometry.GetValue());
-  if (!predicted) return Result<void>::Failure(*predicted.GetError());
-  auto outline = OutlineFromVector(desc, *predicted.GetValue());
-  const auto globalized = GlobalizeOutline(outline, *geometry.GetValue(), desc);
-  if (!globalized) return Result<void>::Failure(*globalized.GetError());
-  EnforceHandleProgress(outline, desc);
-  EnforceContinuity(outline, desc);
-  for (const auto& contour : outline) {
+Result<void> RenderOne(const CompiledDescription& desc, const Stroke& stroke, RenderScratch& scratch, Sink&& sink) {
+  const auto geometry = MakeGeometry(stroke, scratch.geometry);
+  if (!geometry) return geometry;
+  const auto predicted = PredictVector(desc, scratch.geometry, scratch.features, scratch.predictions);
+  if (!predicted) return predicted;
+  OutlineFromVector(desc, scratch.predictions, scratch.outline);
+  const auto globalized = GlobalizeOutline(scratch.outline, scratch.geometry, desc, scratch.frames);
+  if (!globalized) return globalized;
+  EnforceSmoothJoins(scratch.outline, desc, scratch.segments);
+  for (const auto& contour : scratch.outline) {
     for (const auto& command : contour) {
       std::array<Point2f, 3> points{};
       std::size_t count = 0;
@@ -719,13 +785,14 @@ bool StrokeDescRenderer::Contains(std::string_view name) const {
 
 Result<std::vector<PathData>> StrokeDescRenderer::Render(const std::vector<Stroke>& strokes) const {
   std::vector<PathData> result;
+  RenderScratch scratch;
   for (const auto& stroke : strokes) {
     const auto found = impl_->descriptions.find(stroke.desc);
     if (found == impl_->descriptions.end()) {
       return Result<std::vector<PathData>>::Failure(
           {JianziErrorCode::InvalidStrokeDesc, "Unknown StrokeDesc: " + stroke.desc});
     }
-    auto status = RenderOne(found->second, stroke, [&](PathKey key, const Point2f* points, std::size_t count) {
+    auto status = RenderOne(found->second, stroke, scratch, [&](PathKey key, const Point2f* points, std::size_t count) {
       result.push_back({key, {points, points + count}});
     });
     if (!status) return Result<std::vector<PathData>>::Failure(*status.GetError());
@@ -735,13 +802,14 @@ Result<std::vector<PathData>> StrokeDescRenderer::Render(const std::vector<Strok
 
 Result<std::optional<BoundingBox>> StrokeDescRenderer::Measure(const std::vector<Stroke>& strokes) const {
   CurveBounds bounds;
+  RenderScratch scratch;
   for (const auto& stroke : strokes) {
     const auto found = impl_->descriptions.find(stroke.desc);
     if (found == impl_->descriptions.end()) {
       return Result<std::optional<BoundingBox>>::Failure(
           {JianziErrorCode::InvalidStrokeDesc, "Unknown StrokeDesc: " + stroke.desc});
     }
-    const auto status = RenderOne(found->second, stroke, [&](PathKey key, const Point2f* points, std::size_t count) {
+    const auto status = RenderOne(found->second, stroke, scratch, [&](PathKey key, const Point2f* points, std::size_t count) {
       bounds.AddCommand(key, points, count);
     });
     if (!status) return Result<std::optional<BoundingBox>>::Failure(*status.GetError());
